@@ -380,7 +380,7 @@ conversation access. Merge these keys into the existing entry in
         "enabled": true,
         "hooks": {
           "allowConversationAccess": true,
-          "allowPromptInjection": true
+          "allowPromptModification": true
         }
       }
     }
@@ -391,7 +391,7 @@ conversation access. Merge these keys into the existing entry in
 `allowConversationAccess` admits conversation hooks, including
 `before_prompt_build` and `agent_end`, and grants access to the bounded ended
 transcript when the host has a safe source. `session_end` itself can still run as
-a metadata-only hook without the grant. `allowPromptInjection` defaults to
+a metadata-only hook without the grant. `allowPromptModification` defaults to
 allowed; explicitly setting it to `false` blocks `before_prompt_build`, disabling
 automatic recall injection. It does not grant conversation access. See the
 [official hook permissions](https://docs.openclaw.ai/plugins/hooks#permissions-and-scope)
