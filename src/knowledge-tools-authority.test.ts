@@ -175,6 +175,39 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     ]);
   });
 
+  it("reads an exact cited unit in the authorized bank and rejects ambiguous inputs", async () => {
+    const descriptor = registerPluginWithConfig({
+      dynamicBankId: false,
+      bankId: "readback",
+    });
+    const recall = descriptor
+      .create({
+        agentId: "main",
+        sessionKey: "agent:main:main",
+        memoryAudience: {
+          kind: "conversation",
+          agentId: "main",
+          sessionId: "cited",
+          sessionKey: "agent:main:main",
+        },
+        assertInvocationCurrent() {},
+      })
+      .find((t) => t.name === "memory_recall")!;
+    const result = await recall.execute("read", { memory_id: "unit-123" });
+    expect(lastFetchUrl()).toMatch(
+      /\/banks\/auth_test-readback\/memories\/unit-123$/,
+    );
+    expect(result.details).toMatchObject({ ok: true });
+    const count = fetchMock.mock.calls.length;
+    await expect(
+      recall.execute("ambiguous", { memory_id: "unit-123", query: "topic" }),
+    ).rejects.toThrow();
+    await expect(
+      recall.execute("bad", { memory_id: "../other" }),
+    ).rejects.toThrow();
+    expect(fetchMock.mock.calls).toHaveLength(count);
+  });
+
   it("rejects pre-revoked invocation or memory-audience guards with zero SDK or HTTP calls", async () => {
     const createBankSpy = vi.spyOn(HindsightClient.prototype, "createBank");
     const updateBankSpy = vi.spyOn(

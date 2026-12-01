@@ -20,6 +20,8 @@ import type {
 } from "./types.js";
 
 const emit = vi.hoisted(() => vi.fn());
+const summarize = vi.hoisted(() => vi.fn());
+vi.mock("./recall-summary.js", () => ({ summarizeRecall: summarize }));
 vi.mock("openclaw/plugin-sdk/agent-harness-runtime", () => ({
   emitAgentEvent: emit,
 }));
@@ -70,6 +72,7 @@ describe("automatic recall service lifecycle", () => {
     directory = mkdtempSync(join(tmpdir(), "hindsight-recall-cancellation-"));
     hooks = new Map();
     emit.mockReset();
+    summarize.mockReset();
     vi.stubGlobal(
       "fetch",
       vi.fn(
@@ -115,6 +118,161 @@ describe("automatic recall service lifecycle", () => {
   function run() {
     return hooks.get("before_prompt_build")!(event, ctx);
   }
+  async function enableSummary() {
+    await service.stop();
+    api = {
+      ...api,
+      pluginConfig: {
+        ...api.pluginConfig,
+        summary: { enabled: true, model: "p/s" },
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(
+      memory as never,
+    );
+  }
+
+  it("keeps raw recall by default, without running a summary stage", async () => {
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(
+      memory as never,
+    );
+    expect(await run()).toEqual({
+      prependContext: expect.stringContaining("A fixture observation"),
+    });
+    expect(summarize).not.toHaveBeenCalled();
+    expect(
+      emit.mock.calls.every(
+        ([event]) => event.data.kind === "hindsight-memory.recall",
+      ),
+    ).toBe(true);
+  });
+
+  it.each(["Evidence [memory:fixture]", null])(
+    "caches the selected summary or an empty selection",
+    async (note) => {
+      await enableSummary();
+      summarize.mockResolvedValue(note);
+      const first = await run();
+      expect(first).toEqual(
+        note === null
+          ? undefined
+          : { prependContext: expect.stringContaining(note) },
+      );
+      if (note)
+        expect(first?.prependContext).not.toContain("A fixture observation");
+      expect(await run()).toEqual(first);
+      expect(summarize).toHaveBeenCalledTimes(1);
+      expect(summarize.mock.calls[0][0]).toMatchObject({
+        agentId: "main",
+        model: "p/s",
+        latestUserMessage: event.currentUserMessage,
+        results: memory.results,
+      });
+      const stages = emit.mock.calls.map(([e]) => e.data);
+      expect(stages.map((d) => [d.kind, d.state])).toEqual([
+        ["hindsight-memory.recall", "started"],
+        ["hindsight-memory.recall", "completed"],
+        ["hindsight-memory.summary", "started"],
+        ["hindsight-memory.summary", "completed"],
+      ]);
+      expect(new Set(stages.map((d) => d.recallId)).size).toBe(1);
+      expect(stages.at(-1).resultCount).toBe(note ? 1 : 0);
+      expect(JSON.stringify(stages)).not.toContain("fixture");
+    },
+  );
+
+  it("reselects evidence when a retry changes the current message in the same run", async () => {
+    await enableSummary();
+    summarize
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce("Different evidence");
+    expect(await run()).toBeUndefined();
+    expect(
+      await hooks.get("before_prompt_build")!(
+        { ...event, currentUserMessage: "Which ticket was closed?" },
+        ctx,
+      ),
+    ).toEqual({
+      prependContext: expect.stringContaining("Different evidence"),
+    });
+    expect(summarize).toHaveBeenCalledTimes(2);
+  });
+  it("falls back to raw results on model failure", async () => {
+    await enableSummary();
+    summarize.mockRejectedValue(new Error("sensitive provider error"));
+    expect(await run()).toEqual({
+      prependContext: expect.stringContaining("A fixture observation"),
+    });
+    expect(emit.mock.calls.at(-1)?.[0].data).toMatchObject({
+      kind: "hindsight-memory.summary",
+      state: "failed",
+      reason: "error",
+    });
+    expect(JSON.stringify(emit.mock.calls)).not.toContain("sensitive");
+  });
+
+  it("returns raw memories within the hook budget when the provider ignores abort", async () => {
+    await enableSummary();
+    api.config.plugins = {
+      entries: {
+        "hindsight-memory": {
+          hooks: { timeouts: { before_prompt_build: 350 } },
+        },
+      },
+    };
+    summarize.mockImplementation(() => new Promise(() => {}));
+    expect(await run()).toEqual({
+      prependContext: expect.stringContaining("A fixture observation"),
+    });
+    expect(summarize.mock.calls[0][0].signal.aborted).toBe(true);
+    expect(emit.mock.calls.at(-1)?.[0].data).toMatchObject({
+      state: "failed",
+      reason: "timeout",
+    });
+  });
+
+  it("stops pending summary work and suppresses fallback after shutdown", async () => {
+    await enableSummary();
+    const started = deferred<void>();
+    summarize.mockImplementation(() => {
+      started.resolve();
+      return new Promise(() => {});
+    });
+    const pending = run();
+    await started.promise;
+    await service.stop();
+    expect(await pending).toBeUndefined();
+    expect(summarize.mock.calls[0][0].signal.aborted).toBe(true);
+    expect(emit.mock.calls.at(-1)?.[0].data).toMatchObject({
+      kind: "hindsight-memory.summary",
+      state: "cancelled",
+    });
+  });
+
+  it("does not cache or deliver a summary if the memory audience changed during inference", async () => {
+    await enableSummary();
+    let revoked = false;
+    summarize
+      .mockImplementationOnce(async () => {
+        revoked = true;
+        return "stale";
+      })
+      .mockResolvedValue("fresh");
+    const result = await hooks.get("before_prompt_build")!(event, {
+      ...ctx,
+      assertMemoryAudienceCurrent() {
+        if (revoked) throw Error("revoked");
+      },
+    });
+    expect(result).toBeUndefined();
+    expect(await run()).toEqual({
+      prependContext: expect.stringContaining("fresh"),
+    });
+    expect(summarize).toHaveBeenCalledTimes(2);
+  });
+
   it("shares a recall within the running service", async () => {
     const response = deferred<typeof memory>();
     const started = deferred<void>();
