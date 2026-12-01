@@ -69,6 +69,20 @@ describe("summarizeRecall", () => {
     expect(request.messages[0].content).not.toContain("session:two");
   });
 
+  it.each(["```json", "```", "```JSON  "])(
+    "accepts a complete %s fence and grounds the claim",
+    async (opening) => {
+      const { args } = setup(
+        [opening, '{"notes":[{"text":"Approved.","sources":[3]}]}', "```"].join(
+          "\r\n",
+        ),
+      );
+      await expect(summarizeRecall(args)).resolves.toBe(
+        "Approved. [memory:fact-3]",
+      );
+    },
+  );
+
   it("prefers the configured provider/model over the current run", async () => {
     const { args, complete } = setup();
     await expect(
@@ -98,6 +112,12 @@ describe("summarizeRecall", () => {
 
   it.each([
     "not-json",
+    'Preface\n```json\n{"notes":[]}\n```',
+    '```json\n{"notes":[]}\n```\nTrailing prose',
+    '```json\n{"notes":[]}\n```\n```json\n{"notes":[]}\n```',
+    '```json\n{"notes":[{"text":"unsupported","sources":[4]}]}\n```',
+    '```yaml\n{"notes":[]}\n```',
+    '```json\n{"notes":[]}',
     '{"notes":[{"text":"unsupported","sources":[]}]}',
     '{"notes":[{"text":"unsupported","sources":[3.1]}]}',
     '{"notes":[{"text":"unsupported","sources":[4]}]}',
