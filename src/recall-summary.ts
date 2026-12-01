@@ -58,7 +58,9 @@ function renderSummary(
   text: string,
   results: readonly MemoryResult[],
 ): string | null {
-  const parsed: unknown = JSON.parse(text);
+  // Some providers wrap the entire JSON response in a Markdown code fence.
+  const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*)\n```$/i.exec(text.trim());
+  const parsed: unknown = JSON.parse(fenced ? fenced[1] : text);
   if (
     typeof parsed !== "object" ||
     parsed === null ||
