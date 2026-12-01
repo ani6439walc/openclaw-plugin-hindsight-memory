@@ -314,6 +314,18 @@
         "description": "Maximum character length for composed recall query before calling recall.",
         "default": 800
       },
+      "summary": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Summarize automatic recall for the current user request before injection.",
+        "properties": {
+          "enabled": { "type": "boolean", "default": false },
+          "model": {
+            "type": "string",
+            "description": "Optional model reference. Defaults to the current run model, then the agent primary."
+          }
+        }
+      },
       "recallTopK": {
         "type": "integer",
         "minimum": 1,
@@ -564,6 +576,12 @@
     "recallMaxQueryChars": {
       "label": "Recall Max Query Chars",
       "placeholder": "800 (default)"
+    },
+    "summary": { "label": "Automatic Recall Summary" },
+    "summary.enabled": { "label": "Summarize Automatic Recall" },
+    "summary.model": {
+      "label": "Recall Summary Model",
+      "placeholder": "provider/model"
     },
     "recallTopK": {
       "label": "Recall Top K",

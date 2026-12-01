@@ -199,6 +199,8 @@ Optional settings in `~/.openclaw/openclaw.json` under `plugins.entries.hindsigh
 | `preferObservations`       | `false`                        | When `true`, recall drops raw facts already consolidated into an observation while keeping unconsolidated ones. Pair with a `recallTypes` that includes raw types (e.g. `["observation", "world", "experience"]`) to surface just-retained facts before consolidation, without duplicating consolidated content. |
 | `recallMinScores`          | `{}`                           | Optional score floors for auto-recall, keyed by stage (for example `{"reranker": 0.3}`). Missing fields impose no floor; memories with missing or `null` scores pass. Reranker scores are query-local, so use this as a garbage gate rather than a calibrated relevance dial.                                    |
 | `recallRoles`              | `["user", "assistant"]`        | Roles included when building prior context for recall query composition. Options: `user`, `assistant`, `system`, `tool`.                                                                                                                                                                                         |
+| `summary.enabled`          | `false`                        | Use a tool-free model completion to summarize automatic recall before injection.                                                                                                                                                                                                                                 |
+| `summary.model`            | —                              | Optional summary model reference, resolved before the current run model and the agent's effective primary.                                                                                                                                                                                                       |
 | `recallTopK`               | —                              | Max number of memories to inject per turn. Applied after API response as a hard cap.                                                                                                                                                                                                                             |
 | `recallContextTurns`       | `1`                            | Number of user turns to include when composing recall query context. `1` keeps latest-message-only behavior.                                                                                                                                                                                                     |
 | `minTriggerChars`          | `5`                            | Minimum cleaned current query length for automatic recall, before conversation context is added. Positive integer, counted in JavaScript UTF-16 code units (most Chinese characters count as one). Set to `1` to allow single-character requests; empty and operational inputs remain excluded.                  |
@@ -261,6 +263,35 @@ When `dynamicBankId` is enabled (default), OpenClaw derives a separate Hindsight
 ```
 
 Unset options are not sent — existing behaviour is unchanged when you only configure missions (as before). Each bank is configured at most once per gateway process.
+
+### Summarize automatic recall
+
+In `openclaw.json`, the plugin entry contains both the feature configuration and OpenClaw's LLM permissions. For example, to use a specific model:
+
+```json
+{
+  "plugins": {
+    "entries": {
+      "hindsight-memory": {
+        "llm": {
+          "allowAgentIdOverride": true,
+          "allowModelOverride": true,
+          "allowedModels": ["bifrost/gpt-6.2-sol"]
+        },
+        "config": {
+          "summary": { "enabled": true, "model": "bifrost/gpt-6.2-sol" }
+        }
+      }
+    }
+  }
+}
+```
+
+The prompt hook requests the same agent that owns the turn. OpenClaw 2026.11.12 normally runs this hook without a foreground tool binding, so passing that agent ID requires `llm.allowAgentIdOverride`. The summary model follows the same provider/model reference parsing as Skill Harness review. Omitting `config.summary.model` selects the current run model, then the agent's effective primary. Using that primary needs only the agent permission. Selecting a different model, including through a per-turn model selection, also requires `llm.allowModelOverride` and a matching entry in any configured model allowlists. A denied completion falls back to the recalled list.
+
+After retrieval and `recallTopK`, the selected model receives the cleaned current request and recalled evidence. It returns a short note for each relevant claim. Each note carries the selected memory unit IDs as `[memory:ID]` and, where available, document IDs as `[doc:ID]`. Call `memory_recall` with `{"memory_id":"ID"}` to read a cited unit in the caller's authorized bank. A document ID may cover an entire session. Empty selection omits memory context for the turn. Model errors, malformed citations, and summary deadline expiry fall back to the original recall list while the hook remains active. Service shutdown or loss of the hook or audience prevents delivery.
+
+This adds one model completion for a non-empty recall on an uncached turn. It shares the prompt hook's time budget. The plugin emits separate recall and summary lifecycle events on `plugin:hindsight-memory` for Discord Activity; the events contain status, count and timing only, alongside routing identifiers.
 
 ### Manual Knowledge Tools
 

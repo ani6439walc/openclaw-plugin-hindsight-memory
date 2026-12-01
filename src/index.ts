@@ -382,6 +382,30 @@ function createInvocationKnowledgeTools(opts: {
       "agent_knowledge_recall",
       {
         async execute(params) {
+          if (params.memory_id !== undefined) {
+            const id = normalizeNonEmptyString(params.memory_id);
+            if (
+              !id ||
+              !/^[A-Za-z0-9_-]+$/.test(id) ||
+              params.query !== undefined
+            ) {
+              throw new Error(
+                "Pass either a search query or a single memory_id from a [memory:…] reference.",
+              );
+            }
+            const response = await sdk.getMemory({
+              client: lowLevel,
+              path: { bank_id: bankId, memory_id: id },
+            });
+            guard.rethrowAuthorityError();
+            if (response.error || response.data == null)
+              throw new Error(
+                "Unable to read the referenced memory in this bank.",
+              );
+            return formatKnowledgeToolResult(response.data);
+          }
+          if (!normalizeNonEmptyString(params.query))
+            throw new Error("A query or memory_id is required.");
           const maxTokens = parseKnowledgeRecallMaxTokens(params.max_tokens);
           const types = normalizeKnowledgeFactTypes(
             params.fact_types ?? params.types,
@@ -3049,6 +3073,25 @@ function formatOccurredWindow(
   return "";
 }
 
+// Some provider adapters take time to unwind after abort. Release the hook
+// immediately while the provider observes the same signal.
+async function waitForRecallSummary<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  let onAbort: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([work, cancelled]);
+  } finally {
+    signal.removeEventListener("abort", onAbort!);
+  }
+}
+
 export function formatMemories(results: MemoryResult[]): string {
   if (!results || results.length === 0) return "";
   return results
@@ -3598,6 +3641,10 @@ export function getPluginConfig(
       : undefined,
     retainFormat: config.retainFormat === "text" ? "text" : "json",
     retainToolCalls: config.retainToolCalls !== false,
+    summary: {
+      enabled: config.summary?.enabled === true,
+      model: normalizeNonEmptyString(config.summary?.model),
+    },
     recallBudget: config.recallBudget || "mid",
     recallMaxTokens: config.recallMaxTokens || 1024,
     recallTypes: Array.isArray(config.recallTypes)
@@ -4041,6 +4088,7 @@ function registerPlugin(api: OpenClawPluginApi) {
     // Auto-recall: Inject relevant memories before agent processes the message
     // The SDK supplies prepared messages and the current request separately.
     api.on("before_prompt_build", async (event, ctx) => {
+      const hookStarted = performance.now();
       const recallGeneration = serviceGeneration;
       const recallController =
         serviceAbortController ??
@@ -4051,18 +4099,23 @@ function registerPlugin(api: OpenClawPluginApi) {
           recallController &&
         recallGeneration === serviceGeneration &&
         !recallController.signal.aborted;
-      if (!isCurrentRecall()) return;
+      if (!recallController || !isCurrentRecall()) return;
+      const assertCurrent = () => {
+        recallController.signal.throwIfAborted();
+        ctx.hookInvocation?.assertActive();
+        ctx.assertMemoryAudienceCurrent?.();
+      };
       // Optional perf instrumentation (#1406). Captured here at hook entry so
       // the early-return paths below don't influence the measurement of slow
       // recall calls — perf lines are only emitted on the recall path.
       const perfHookStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
-      let finishHindsightMemoryRecall: (terminal: {
+      let finishStage: (terminal: {
         state: "completed" | "failed" | "cancelled" | "skipped";
         resultCount?: number;
         reason?: "timeout" | "error" | "service_stopped" | "client_unavailable";
       }) => void = () => {};
-      const cancelHindsightMemoryRecall = () =>
-        finishHindsightMemoryRecall({
+      const cancelStage = () =>
+        finishStage({
           state: "cancelled",
           reason: "service_stopped",
         });
@@ -4075,6 +4128,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           return;
         }
 
+        assertCurrent();
         const sessionKey = ctx?.sessionKey;
         if (shouldSkipSession(sessionKey, skipRecallPatterns)) {
           debug(
@@ -4137,10 +4191,21 @@ function registerPlugin(api: OpenClawPluginApi) {
           );
           return;
         }
-        const runRecallCacheKey =
-          typeof ctx?.runId === "string" && ctx.runId.trim().length > 0
-            ? `${ctx.runId.trim()}::${bankId}`
-            : undefined;
+        // A host retry can prepare a different message or use a different model
+        // within the same run. A summary is specific to both.
+        const runRecallCacheKey = ctx?.runId?.trim()
+          ? JSON.stringify([
+              ctx.runId.trim(),
+              bankId,
+              ...(pluginConfig.summary?.enabled
+                ? [
+                    createHash("sha256").update(extracted).digest("hex"),
+                    ctx.modelProviderId,
+                    ctx.modelId,
+                  ]
+                : []),
+            ])
+          : undefined;
         if (runRecallCacheKey && recallResultByRunId.has(runRecallCacheKey)) {
           const cachedRunResult = recallResultByRunId.get(runRecallCacheKey);
           debug(
@@ -4185,8 +4250,9 @@ function registerPlugin(api: OpenClawPluginApi) {
 
         // Progress is best-effort telemetry, never a dependency of memory recall.
         const hindsightMemoryRecallId = randomUUID();
-        const hindsightMemoryProgressStart = Date.now();
-        let hindsightMemoryProgressFinished = false;
+        let stage: "recall" | "summary" = "recall";
+        let stageStarted = Date.now();
+        let stageFinished = false;
         const emitHindsightMemoryProgress = (
           details: Record<string, unknown>,
         ) => {
@@ -4198,7 +4264,7 @@ function registerPlugin(api: OpenClawPluginApi) {
               stream: "plugin:hindsight-memory",
               sessionKey: sessionKeyForCache,
               data: {
-                kind: "hindsight-memory.recall",
+                kind: `hindsight-memory.${stage}`,
                 pluginId: "hindsight-memory",
                 recallId: hindsightMemoryRecallId,
                 ...(sessionKeyForCache === undefined
@@ -4212,31 +4278,27 @@ function registerPlugin(api: OpenClawPluginApi) {
             // Failed subscribers must not interrupt recall.
           }
         };
-        finishHindsightMemoryRecall = (terminal) => {
-          if (hindsightMemoryProgressFinished) return;
-          hindsightMemoryProgressFinished = true;
+        finishStage = (terminal) => {
+          if (stageFinished) return;
+          stageFinished = true;
           emitHindsightMemoryProgress({
             ...terminal,
-            durationMs: Math.max(0, Date.now() - hindsightMemoryProgressStart),
+            durationMs: Math.max(0, Date.now() - stageStarted),
           });
         };
         emitHindsightMemoryProgress({ state: "started" });
-        recallController?.signal.addEventListener(
-          "abort",
-          cancelHindsightMemoryRecall,
-          {
-            once: true,
-          },
-        );
+        recallController?.signal.addEventListener("abort", cancelStage, {
+          once: true,
+        });
         if (!isCurrentRecall()) {
-          cancelHindsightMemoryRecall();
+          cancelStage();
           return;
         }
 
         // Wait for client to be ready
         const clientGlobal = (global as any).__hindsightClient;
         if (!clientGlobal) {
-          finishHindsightMemoryRecall({
+          finishStage({
             state: "skipped",
             reason: "client_unavailable",
           });
@@ -4248,7 +4310,7 @@ function registerPlugin(api: OpenClawPluginApi) {
 
         await clientGlobal.waitForReady();
         if (!isCurrentRecall()) {
-          cancelHindsightMemoryRecall();
+          cancelStage();
           return;
         }
 
@@ -4256,11 +4318,11 @@ function registerPlugin(api: OpenClawPluginApi) {
         const client =
           await clientGlobal.getClientForContext(resolvedCtxForRecall);
         if (!isCurrentRecall()) {
-          cancelHindsightMemoryRecall();
+          cancelStage();
           return;
         }
         if (!client) {
-          finishHindsightMemoryRecall({
+          finishStage({
             state: "skipped",
             reason: "client_unavailable",
           });
@@ -4315,18 +4377,19 @@ function registerPlugin(api: OpenClawPluginApi) {
         const recallStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
         const response = await recallPromise;
         if (!isCurrentRecall()) {
-          cancelHindsightMemoryRecall();
+          cancelStage();
           return;
         }
         const recallElapsedMs = pluginConfig.debugPerfTiming
           ? Date.now() - recallStart
           : 0;
 
+        assertCurrent();
         if (!response.results || response.results.length === 0) {
           if (runRecallCacheKey) {
             setCappedMapValue(recallResultByRunId, runRecallCacheKey, null);
           }
-          finishHindsightMemoryRecall({ state: "completed", resultCount: 0 });
+          finishStage({ state: "completed", resultCount: 0 });
           if (pluginConfig.debugPerfTiming) {
             log.info(
               formatHookPerf(
@@ -4352,13 +4415,78 @@ function registerPlugin(api: OpenClawPluginApi) {
           ? response.results.slice(0, pluginConfig.recallTopK)
           : response.results;
 
-        debug(
-          `[Hindsight] After topK (${pluginConfig.recallTopK ?? "unlimited"}): ${results.length} results injected`,
-        );
-
-        // Format memories as a bullet list (text + type + date + occurred window +
-        // [doc:<document_id>], each part present only when the memory carries it)
-        const memoriesFormatted = formatMemories(results);
+        finishStage({
+          state: "completed",
+          resultCount: results.length,
+        });
+        let memoriesFormatted: string | null;
+        if (pluginConfig.summary?.enabled) {
+          stage = "summary";
+          stageStarted = Date.now();
+          stageFinished = false;
+          emitHindsightMemoryProgress({ state: "started" });
+          const hookSettings =
+            api.config.plugins?.entries?.["hindsight-memory"]?.hooks;
+          const hookTimeoutMs =
+            hookSettings?.timeouts?.before_prompt_build ??
+            hookSettings?.timeoutMs ??
+            15_000;
+          // The host expires the whole hook, including client setup and recall.
+          // Reserve time to return raw evidence if the summary is late.
+          const remainingMs = Math.floor(
+            hookTimeoutMs - (performance.now() - hookStarted) - 250,
+          );
+          const deadline = AbortSignal.timeout(Math.max(0, remainingMs));
+          const signal = AbortSignal.any([recallController.signal, deadline]);
+          try {
+            if (remainingMs <= 0)
+              throw new DOMException("Hook budget exhausted", "TimeoutError");
+            const agentId = resolvedCtxForRecall?.agentId;
+            if (!agentId) throw new Error("Missing summary agent identity");
+            memoriesFormatted = await waitForRecallSummary(
+              import("./recall-summary.js").then(({ summarizeRecall }) => {
+                assertCurrent();
+                signal.throwIfAborted();
+                return summarizeRecall({
+                  api,
+                  agentId,
+                  model: pluginConfig.summary?.model,
+                  currentRun: ctx,
+                  latestUserMessage: extracted,
+                  results,
+                  signal,
+                });
+              }),
+              signal,
+            );
+            assertCurrent();
+            signal.throwIfAborted();
+            finishStage({
+              state: "completed",
+              resultCount: memoriesFormatted === null ? 0 : 1,
+            });
+          } catch (error) {
+            assertCurrent();
+            const timedOut =
+              deadline.aborted ||
+              (error instanceof Error && error.name === "TimeoutError");
+            finishStage({
+              state: "failed",
+              reason: timedOut ? "timeout" : "error",
+            });
+            log.warn(
+              `Auto-recall summary ${timedOut ? "timed out" : "failed"}; using recalled memories`,
+            );
+            memoriesFormatted = formatMemories(results);
+          }
+          if (memoriesFormatted === null) {
+            if (runRecallCacheKey)
+              setCappedMapValue(recallResultByRunId, runRecallCacheKey, null);
+            return;
+          }
+        } else {
+          memoriesFormatted = formatMemories(results);
+        }
 
         const contextMessage = `<hindsight_memory_plugin>
 ${pluginConfig.recallPromptPreamble || DEFAULT_RECALL_PROMPT_PREAMBLE}
@@ -4371,7 +4499,7 @@ ${memoriesFormatted}
           `[Hindsight] Auto-recall: Injecting ${results.length} memories from bank ${bankId}`,
         );
         log.info(
-          `injecting ${results.length} memories into context (bank: ${bankId})`,
+          `injecting memory context from ${results.length} recalled results (bank: ${bankId})`,
         );
         log.trackRecall(bankId, results.length);
 
@@ -4388,10 +4516,6 @@ ${memoriesFormatted}
         // Keep recalled memories outside the system prompt by default so the
         // provider can reuse its stable prompt prefix across turns. Users who
         // need system-level memory context can still opt into prepend or append.
-        finishHindsightMemoryRecall({
-          state: "completed",
-          resultCount: results.length,
-        });
         const position = pluginConfig.recallInjectionPosition ?? "user";
         const injectionResult: Exclude<CachedRecallPromptResult, null> =
           position === "append"
@@ -4409,9 +4533,9 @@ ${memoriesFormatted}
         return injectionResult;
       } catch (error) {
         if (!isCurrentRecall()) {
-          cancelHindsightMemoryRecall();
+          cancelStage();
         } else {
-          finishHindsightMemoryRecall({
+          finishStage({
             state: "failed",
             reason:
               error instanceof DOMException && error.name === "TimeoutError"
@@ -4443,10 +4567,7 @@ ${memoriesFormatted}
         }
         return;
       } finally {
-        recallController?.signal.removeEventListener(
-          "abort",
-          cancelHindsightMemoryRecall,
-        );
+        recallController?.signal.removeEventListener("abort", cancelStage);
       }
     });
 
@@ -4913,11 +5034,28 @@ ${memoriesFormatted}
               .filter((t) => KNOWLEDGE_TOOL_RENAMES[t.name])
               .map((t): AnyAgentTool => {
                 const override = KNOWLEDGE_TOOL_RENAMES[t.name]!;
+                const parameters =
+                  t.name === "agent_knowledge_recall"
+                    ? {
+                        ...t.parameters,
+                        properties: {
+                          ...(isRecord(t.parameters.properties)
+                            ? t.parameters.properties
+                            : {}),
+                          memory_id: {
+                            type: "string",
+                            description:
+                              "Read this exact memory unit in the current bank. Supply the ID from [memory:ID] instead of query.",
+                          },
+                        },
+                        required: [],
+                      }
+                    : t.parameters;
                 return {
                   name: override.name,
                   label: override.label ?? t.label,
                   description: override.description ?? t.description,
-                  parameters: t.parameters,
+                  parameters,
                   async execute(_id: string, params: Record<string, unknown>) {
                     return await executeAuthorized(async (rawToolsByName) => {
                       const delegate = rawToolsByName.get(t.name);
