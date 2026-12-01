@@ -86,7 +86,7 @@ SDK emitter works inside agent-scoped prompt hooks, where the registration API
 method `api.agent.events.emitAgentEvent` can return `global side effects disabled`.
 Expired hook invocations do not emit events.
 
-The `data` payload contains:
+The `hindsight-memory.recall` event payload contains:
 
 | Field         | Meaning                                                                                                          |
 | ------------- | ---------------------------------------------------------------------------------------------------------------- |
@@ -98,6 +98,11 @@ The `data` payload contains:
 | `durationMs`  | Terminal events only: elapsed milliseconds since `started`, including client initialization and readiness waits. |
 | `resultCount` | Completed events only: number of retrieved results, including zero.                                              |
 | `reason`      | Failure: `timeout` or `error`; cancellation: `service_stopped`; skipped after starting: `client_unavailable`.    |
+
+When summarization runs, `hindsight-memory.summary` events share the same
+`recallId`. Each terminal summary event reports the summary stage duration in
+`durationMs` and the elapsed time since recall started in `totalDurationMs`,
+including when the summary fails or is cancelled.
 
 Provider/session filters, disabled automatic recall, and other prechecks that
 return before recall starts emit no events. Correlate events by `recallId` and
