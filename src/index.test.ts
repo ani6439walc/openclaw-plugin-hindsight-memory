@@ -487,19 +487,46 @@ describe("formatMemories", () => {
 });
 
 // ---------------------------------------------------------------------------
-// formatCurrentTimeForRecall — UTC label (#1789, mirrors #1568)
+// formatCurrentTimeForRecall
 // ---------------------------------------------------------------------------
 
 describe("formatCurrentTimeForRecall", () => {
-  it("renders the UTC suffix so the LLM doesn't misread it as local time", () => {
-    const fixed = new Date(Date.UTC(2026, 4, 27, 16, 25, 0)); // 2026-05-27 16:25 UTC
-    expect(formatCurrentTimeForRecall(fixed)).toBe("2026-05-27 16:25 UTC");
+  it.each([
+    ["UTC", "2026-01-03T04:05:00Z", "Current time (UTC): 2026-01-03 04:05"],
+    [
+      "Asia/Taipei",
+      "2026-12-01T17:34:00Z",
+      "Current time (UTC+08:00): 2026-12-02 01:34",
+    ],
+    [
+      "Asia/Kathmandu",
+      "2026-12-01T18:15:00Z",
+      "Current time (UTC+05:45): 2026-12-02 00:00",
+    ],
+    [
+      "America/New_York",
+      "2026-07-01T03:00:00Z",
+      "Current time (UTC-04:00): 2026-06-30 23:00",
+    ],
+    [
+      "America/New_York",
+      "2026-12-01T03:00:00Z",
+      "Current time (UTC-05:00): 2026-11-30 22:00",
+    ],
+  ])("formats %s at %s", (zone, instant, expected) => {
+    expect(formatCurrentTimeForRecall(new Date(instant), zone)).toBe(expected);
   });
 
-  it("zero-pads month / day / hours / minutes", () => {
-    const fixed = new Date(Date.UTC(2026, 0, 3, 4, 5, 0));
-    expect(formatCurrentTimeForRecall(fixed)).toBe("2026-01-03 04:05 UTC");
-  });
+  it.each([undefined, "Invalid/Zone"])(
+    "uses the host timezone for %s",
+    (zone) => {
+      const date = new Date("2026-12-01T17:34:00Z");
+      const host = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      expect(formatCurrentTimeForRecall(date, zone)).toBe(
+        formatCurrentTimeForRecall(date, host),
+      );
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------
