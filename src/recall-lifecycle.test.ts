@@ -118,13 +118,14 @@ describe("automatic recall service lifecycle", () => {
   function run() {
     return hooks.get("before_prompt_build")!(event, ctx);
   }
-  async function enableSummary() {
+  async function enableSummary(recallPromptPreamble?: string) {
     await service.stop();
     api = {
       ...api,
       pluginConfig: {
         ...api.pluginConfig,
         summary: { enabled: true, model: "p/s" },
+        recallPromptPreamble,
       },
     };
     plugin.register!(api);
@@ -138,9 +139,10 @@ describe("automatic recall service lifecycle", () => {
     vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(
       memory as never,
     );
-    expect(await run()).toEqual({
-      prependContext: expect.stringContaining("A fixture observation"),
-    });
+    const block = (await run())?.prependContext;
+    expect(block).toContain("Retrieved memories from past conversations.");
+    expect(block).toContain("A fixture observation");
+    expect(block).not.toContain("memory_recall");
     expect(summarize).not.toHaveBeenCalled();
     expect(
       emit.mock.calls.every(
@@ -170,8 +172,16 @@ describe("automatic recall service lifecycle", () => {
           ? undefined
           : { prependContext: expect.stringContaining(note) },
       );
-      if (note)
+      if (note) {
+        expect(first?.prependContext).toContain(
+          'memory_recall with {"memory_id":"ID"}',
+        );
+        expect(first?.prependContext).toContain(
+          "Summary of past conversations",
+        );
+        expect(first?.prependContext?.match(/\[memory:/g)).toHaveLength(1);
         expect(first?.prependContext).not.toContain("A fixture observation");
+      }
       expect(await run()).toEqual(first);
       expect(summarize).toHaveBeenCalledTimes(1);
       expect(summarize.mock.calls[0][0]).toMatchObject({
@@ -198,6 +208,15 @@ describe("automatic recall service lifecycle", () => {
     },
   );
 
+  it("keeps a custom preamble and uses the configured timezone for a summary", async () => {
+    await enableSummary("Custom introduction.");
+    api.config.agents = { defaults: { userTimezone: "Asia/Taipei" } };
+    summarize.mockResolvedValue("Evidence [memory:fixture]");
+    const block = (await run())?.prependContext;
+    expect(block).toContain("Custom introduction. If a detail");
+    expect(block).toContain("Current time (UTC+08:00): ");
+  });
+
   it("reselects evidence when a retry changes the current message in the same run", async () => {
     await enableSummary();
     summarize
@@ -217,9 +236,10 @@ describe("automatic recall service lifecycle", () => {
   it("falls back to raw results on model failure", async () => {
     await enableSummary();
     summarize.mockRejectedValue(new Error("sensitive provider error"));
-    expect(await run()).toEqual({
-      prependContext: expect.stringContaining("A fixture observation"),
-    });
+    const block = (await run())?.prependContext;
+    expect(block).toContain("Retrieved memories from past conversations.");
+    expect(block).toContain("A fixture observation");
+    expect(block).not.toContain("memory_recall");
     expect(emit.mock.calls.at(-1)?.[0].data).toMatchObject({
       kind: "hindsight-memory.summary",
       state: "failed",

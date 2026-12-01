@@ -1023,19 +1023,40 @@ export async function flushRetainQueue(
   }
 }
 
-const DEFAULT_RECALL_PROMPT_PREAMBLE =
-  "Relevant memories from past conversations (prioritize recent when conflicting). Only use memories that are directly useful to continue this conversation; ignore the rest:";
+const RAW_RECALL_PREAMBLE =
+  "Retrieved memories from past conversations. Use only the entries that help answer the current request.";
+const SUMMARY_RECALL_PREAMBLE =
+  "Summary of past conversations selected for this request.";
+const CORRECTION_GUIDANCE =
+  "Give the user's latest explicit correction precedence over older memories.";
+const SUMMARY_LOOKUP_GUIDANCE =
+  'If a detail that matters to the answer is missing or unclear, use memory_recall with {"memory_id":"ID"}. Use the value after memory: in the note’s citation as the ID.';
 
-export function formatCurrentTimeForRecall(date = new Date()): string {
-  const year = date.getUTCFullYear();
-  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
-  const day = String(date.getUTCDate()).padStart(2, "0");
-  const hours = String(date.getUTCHours()).padStart(2, "0");
-  const minutes = String(date.getUTCMinutes()).padStart(2, "0");
-  // Suffix with " UTC" so the LLM doesn't misread the timestamp as local
-  // time and make wrong recency judgments. Mirrors the fix landed for the
-  // Claude Code integration in #1568. (#1789)
-  return `${year}-${month}-${day} ${hours}:${minutes} UTC`;
+export function formatCurrentTimeForRecall(
+  date = new Date(),
+  timeZone?: string,
+): string {
+  const options: Intl.DateTimeFormatOptions = {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+    timeZoneName: "longOffset",
+  };
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-US", { ...options, timeZone });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    formatter = new Intl.DateTimeFormat("en-US", options);
+  }
+  const parts = Object.fromEntries(
+    formatter.formatToParts(date).map(({ type, value }) => [type, value]),
+  );
+  const offset = parts.timeZoneName.replace(/^GMT(?:\+00:00)?/, "UTC");
+  return `Current time (${offset}): ${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
 }
 
 /** Connect either transport, then apply the same client and bank initialization. */
@@ -3687,7 +3708,7 @@ export function getPluginConfig(
       typeof config.recallPromptPreamble === "string" &&
       config.recallPromptPreamble.trim().length > 0
         ? config.recallPromptPreamble
-        : DEFAULT_RECALL_PROMPT_PREAMBLE,
+        : undefined,
     recallInjectionPosition:
       typeof config.recallInjectionPosition === "string" &&
       ["prepend", "append", "user"].includes(config.recallInjectionPosition)
@@ -4425,6 +4446,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           resultCount: results.length,
         });
         let memoriesFormatted: string | null;
+        let hasSummary = false;
         if (pluginConfig.summary?.enabled) {
           stage = "summary";
           stageStarted = Date.now();
@@ -4466,6 +4488,7 @@ function registerPlugin(api: OpenClawPluginApi) {
             );
             assertCurrent();
             signal.throwIfAborted();
+            hasSummary = memoriesFormatted !== null;
             finishStage({
               state: "completed",
               resultCount: memoriesFormatted === null ? 0 : 1,
@@ -4493,9 +4516,12 @@ function registerPlugin(api: OpenClawPluginApi) {
           memoriesFormatted = formatMemories(results);
         }
 
+        const preamble =
+          pluginConfig.recallPromptPreamble ??
+          `${hasSummary ? SUMMARY_RECALL_PREAMBLE : RAW_RECALL_PREAMBLE} ${CORRECTION_GUIDANCE}`;
         const contextMessage = `<hindsight_memory_plugin>
-${pluginConfig.recallPromptPreamble || DEFAULT_RECALL_PROMPT_PREAMBLE}
-Current time - ${formatCurrentTimeForRecall()}
+${preamble}${hasSummary ? " " + SUMMARY_LOOKUP_GUIDANCE : ""}
+${formatCurrentTimeForRecall(new Date(), api.config?.agents?.defaults?.userTimezone)}
 
 ${memoriesFormatted}
 </hindsight_memory_plugin>`;
