@@ -153,7 +153,17 @@ describe("automatic recall service lifecycle", () => {
     "caches the selected summary or an empty selection",
     async (note) => {
       await enableSummary();
-      summarize.mockResolvedValue(note);
+      const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+      vi.mocked(HindsightClient.prototype.recall).mockImplementation(
+        async () => {
+          clock.mockReturnValue(2700);
+          return memory as never;
+        },
+      );
+      summarize.mockImplementation(async () => {
+        clock.mockReturnValue(3211);
+        return note;
+      });
       const first = await run();
       expect(first).toEqual(
         note === null
@@ -178,7 +188,12 @@ describe("automatic recall service lifecycle", () => {
         ["hindsight-memory.summary", "completed"],
       ]);
       expect(new Set(stages.map((d) => d.recallId)).size).toBe(1);
-      expect(stages.at(-1).resultCount).toBe(note ? 1 : 0);
+      expect(stages[1].durationMs).toBe(1700);
+      expect(stages.at(-1)).toMatchObject({
+        resultCount: note ? 1 : 0,
+        durationMs: 511,
+        totalDurationMs: 2211,
+      });
       expect(JSON.stringify(stages)).not.toContain("fixture");
     },
   );

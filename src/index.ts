@@ -4251,7 +4251,8 @@ function registerPlugin(api: OpenClawPluginApi) {
         // Progress is best-effort telemetry, never a dependency of memory recall.
         const hindsightMemoryRecallId = randomUUID();
         let stage: "recall" | "summary" = "recall";
-        let stageStarted = Date.now();
+        const recallStartedAt = Date.now();
+        let stageStarted = recallStartedAt;
         let stageFinished = false;
         const emitHindsightMemoryProgress = (
           details: Record<string, unknown>,
@@ -4281,9 +4282,13 @@ function registerPlugin(api: OpenClawPluginApi) {
         finishStage = (terminal) => {
           if (stageFinished) return;
           stageFinished = true;
+          const finishedAt = Date.now();
           emitHindsightMemoryProgress({
             ...terminal,
-            durationMs: Math.max(0, Date.now() - stageStarted),
+            durationMs: Math.max(0, finishedAt - stageStarted),
+            ...(stage === "summary" && {
+              totalDurationMs: Math.max(0, finishedAt - recallStartedAt),
+            }),
           });
         };
         emitHindsightMemoryProgress({ state: "started" });
