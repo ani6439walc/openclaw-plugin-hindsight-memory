@@ -71,6 +71,8 @@ export interface MemoryScope {
   skipRetainSessions?: string[];
 }
 
+export type RetainDocumentRotation = "none" | "weekly" | "monthly";
+
 export interface PluginConfig {
   /** Automatic recall/retain are enabled unless excluded by these session-key globs. */
   scope?: MemoryScope;
@@ -140,6 +142,12 @@ export interface PluginConfig {
   recallRoles?: Array<"user" | "assistant" | "system" | "tool">; // Roles to include when composing contextual recall query. Default: ['user', 'assistant']
   retainEveryNTurns?: number; // Retain every Nth turn (1 = every turn, default: 1). Values > 1 enable chunked retention.
   retainOverlapTurns?: number; // Extra prior turns included when chunked retention fires (default: 0). Window = retainEveryNTurns + retainOverlapTurns.
+  /**
+   * With append support, "none" (default) uses one document per session (`openclaw:<sessionKey>`).
+   * "weekly" adds an ISO 8601 week suffix (e.g. `:2026-W49`), and "monthly" adds a calendar month suffix (e.g. `:2026-12`).
+   * Periods follow `agents.defaults.userTimezone`, falling back to the host timezone.
+   */
+  retainDocumentRotation?: RetainDocumentRotation;
   summary?: { enabled?: boolean; model?: string };
   recallTopK?: number; // Max number of memories to inject. Default: unlimited
   recallContextTurns?: number; // Number of user turns to include in recall query context. Default: 1 (latest only)

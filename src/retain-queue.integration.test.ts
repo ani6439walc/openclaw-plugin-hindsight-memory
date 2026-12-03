@@ -18,6 +18,7 @@ const tempDirs: string[] = [];
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
@@ -355,6 +356,44 @@ describe("retain queue idempotent replay", () => {
     // The stopped generation must not resume against a restarted client.
     await vi.waitFor(() => expect(server.retainBodies).toHaveLength(1));
     expect(readQueue(queuePath)).toHaveLength(1);
+  });
+});
+
+describe("retain document rotation", () => {
+  it("appends within the same ISO week and rotates at Monday midnight in the configured timezone", async () => {
+    vi.stubEnv("TZ", "UTC");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const server = installFakeServer("supported");
+    const harness = makeApi(makeQueuePath(), 1_000, {
+      retainDocumentRotation: "weekly",
+    });
+    harness.api.config.agents = { defaults: { userTimezone: "Asia/Taipei" } };
+    const service = harness.service();
+    await service.start();
+    try {
+      const session = "weekly-rotation";
+      for (const [instant, text] of [
+        ["2026-12-04T00:00:00.000Z", "Retain on Friday."],
+        ["2026-12-06T15:59:59.999Z", "Retain before the Taipei week boundary."],
+        ["2026-12-06T16:00:00.000Z", "Retain at the Taipei week boundary."],
+      ]) {
+        vi.setSystemTime(new Date(instant));
+        const { event, ctx } = conversation(text, session);
+        await harness.agentEnd()(event, ctx);
+      }
+
+      const documentBase = `openclaw:agent:main:discord:direct:${session}`;
+      expect(server.retainBodies.map((body) => body.items)).toEqual(
+        ["2026-W49", "2026-W49", "2026-W50"].map((week) => [
+          expect.objectContaining({
+            document_id: `${documentBase}:${week}`,
+            update_mode: "append",
+          }),
+        ]),
+      );
+    } finally {
+      await service.stop();
+    }
   });
 });
 
