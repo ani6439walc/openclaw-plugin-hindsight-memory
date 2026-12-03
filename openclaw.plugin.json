@@ -238,6 +238,12 @@
         "minimum": 0,
         "default": 0
       },
+      "retainDocumentRotation": {
+        "type": "string",
+        "description": "Rotate append-mode session documents by ISO week or calendar month in agents.defaults.userTimezone, falling back to the host timezone. The default keeps one append-mode document per session.",
+        "enum": ["none", "weekly", "monthly"],
+        "default": "none"
+      },
       "recallBudget": {
         "type": "string",
         "description": "Recall effort level. Higher budgets use more retrieval strategies for better results but take longer.",
@@ -539,6 +545,10 @@
     "retainOverlapTurns": {
       "label": "Retain Overlap Turns",
       "placeholder": "0 (no overlap, default)"
+    },
+    "retainDocumentRotation": {
+      "label": "Retain Document Rotation",
+      "placeholder": "none (default), weekly, or monthly"
     },
     "recallBudget": {
       "label": "Recall Budget",

@@ -3686,6 +3686,11 @@ export function getPluginConfig(
       config.retainOverlapTurns >= 0
         ? config.retainOverlapTurns
         : 0,
+    retainDocumentRotation:
+      config.retainDocumentRotation === "weekly" ||
+      config.retainDocumentRotation === "monthly"
+        ? config.retainDocumentRotation
+        : "none",
     recallTopK:
       typeof config.recallTopK === "number" ? config.recallTopK : undefined,
     recallContextTurns:
@@ -4901,6 +4906,7 @@ ${memoriesFormatted}
               : undefined,
             tags: inlineRetainTags,
             appendSupported: supportsUpdateModeAppend,
+            timeZone: api.config?.agents?.defaults?.userTimezone,
             operationId: createAsyncRetainOperationId(),
           },
         );
@@ -5170,6 +5176,45 @@ function extractThreadId(channelId: string | undefined): string | undefined {
   return match?.[1];
 }
 
+export function formatDocumentRotationBucket(
+  now: number,
+  rotation: "weekly" | "monthly",
+  timeZone?: string,
+): string {
+  const options: Intl.DateTimeFormatOptions = {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  };
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-US", { ...options, timeZone });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    formatter = new Intl.DateTimeFormat("en-US", options);
+  }
+  const { year, month, day } = Object.fromEntries(
+    formatter
+      .formatToParts(new Date(now))
+      .map(({ type, value }) => [type, value]),
+  );
+  if (rotation === "monthly") return `${year}-${month}`;
+
+  // The Thursday of a Monday–Sunday week determines its ISO week-year.
+  const thursday = new Date(
+    Date.UTC(Number(year), Number(month) - 1, Number(day)),
+  );
+  const daysSinceMonday = (thursday.getUTCDay() + 6) % 7;
+  thursday.setUTCDate(thursday.getUTCDate() + 3 - daysSinceMonday);
+  const isoYear = thursday.getUTCFullYear();
+  const isoWeek =
+    Math.floor(
+      (thursday.getTime() - Date.UTC(isoYear, 0, 1)) /
+        (7 * 24 * 60 * 60 * 1000),
+    ) + 1;
+  return `${isoYear}-W${String(isoWeek).padStart(2, "0")}`;
+}
+
 export function buildRetainRequest(
   transcript: string,
   messageCount: number,
@@ -5183,12 +5228,12 @@ export function buildRetainRequest(
     tags?: string[];
     /**
      * Whether the live Hindsight API supports `update_mode: 'append'`. When
-     * true, the request gets a stable per-session document id and
-     * `updateMode: 'append'` so each retain concatenates to the existing
-     * document. When false, falls back to a unique per-turn document id so
-     * prior turns aren't overwritten. Defaults to false (conservative).
+     * true, the request appends to a stable document for the session and
+     * configured rotation period. When false, the request uses a unique
+     * per-turn or per-window document id. Defaults to false.
      */
     appendSupported?: boolean;
+    timeZone?: string;
     /** Stable UUID allocated before the initial asynchronous retain request. */
     operationId?: string;
   },
@@ -5201,18 +5246,16 @@ export function buildRetainRequest(
   const retentionScope = options?.retentionScope || "turn";
   const documentBase = getSessionDocumentBase(resolvedCtx);
   const documentKind = retentionScope === "window" ? "window" : "turn";
-  // Retains are session-scoped: all turns accumulate under one document id when
-  // the API can append. On legacy APIs without append support, every retain on
-  // the same id would silently overwrite prior turns (behavior pre-#932), so
-  // fall back to per-turn ids there.
   const useSessionScopedDoc = options?.appendSupported === true;
-  // The fallback id carries a per-process boot token because `turnIndex` comes
-  // from an in-memory counter: without it, a host restart replays
-  // `…:turn:000001` onto the previous cycle's document and `update_mode:
-  // 'replace'` deletes what was there. (#3686)
-  const documentId = useSessionScopedDoc
-    ? documentBase
-    : `${documentBase}:${documentKind}:${getDocumentIdBootToken()}:${String(turnIndex).padStart(6, "0")}`;
+  const rotation = pluginConfig.retainDocumentRotation;
+  let documentId = documentBase;
+  if (!useSessionScopedDoc) {
+    // The boot token prevents replace-mode writes from overwriting documents
+    // from a previous host process when the in-memory turn index resets. (#3686)
+    documentId = `${documentBase}:${documentKind}:${getDocumentIdBootToken()}:${String(turnIndex).padStart(6, "0")}`;
+  } else if (rotation === "weekly" || rotation === "monthly") {
+    documentId = `${documentBase}:${formatDocumentRotationBucket(now, rotation, options?.timeZone)}`;
+  }
   const provider = effectiveCtx?.messageProvider || parsedSession.provider;
   const channelId =
     sanitizeChannelId(effectiveCtx?.channelId, provider) ||

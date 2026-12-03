@@ -12,6 +12,7 @@ import {
   stripMemoryTags,
   extractRecallQuery,
   formatCurrentTimeForRecall,
+  formatDocumentRotationBucket,
   formatMemories,
   prepareRetentionTranscript,
   sliceLastTurnsByUserBoundary,
@@ -533,6 +534,46 @@ describe("formatCurrentTimeForRecall", () => {
 // retention helpers
 // ---------------------------------------------------------------------------
 
+describe("formatDocumentRotationBucket", () => {
+  it.each([
+    ["2024-12-30", "2025-W01"],
+    ["2026-12-31", "2026-W53"],
+    ["2027-01-01", "2026-W53"],
+    ["2027-01-04", "2027-W01"],
+  ])("assigns %s to ISO week %s", (date, expected) => {
+    expect(
+      formatDocumentRotationBucket(Date.parse(date), "weekly", "UTC"),
+    ).toBe(expected);
+  });
+
+  it.each([
+    ["weekly", "2026-12-06T16:30:00.000Z", "UTC", "2026-W49"],
+    ["weekly", "2026-12-06T16:30:00.000Z", "Asia/Taipei", "2026-W50"],
+    ["monthly", "2026-11-30T16:30:00.000Z", "UTC", "2026-11"],
+    ["monthly", "2026-11-30T16:30:00.000Z", "America/Los_Angeles", "2026-11"],
+    ["monthly", "2026-11-30T16:30:00.000Z", "Asia/Taipei", "2026-12"],
+    ["monthly", "2026-12-31T16:00:00.000Z", "Asia/Taipei", "2027-01"],
+  ] as const)(
+    "uses the %s bucket at %s in %s",
+    (rotation, instant, zone, expected) => {
+      expect(
+        formatDocumentRotationBucket(Date.parse(instant), rotation, zone),
+      ).toBe(expected);
+    },
+  );
+
+  it.each([undefined, "Invalid/Zone"])(
+    "uses the host timezone for %s",
+    (zone) => {
+      const now = Date.parse("2026-11-30T16:30:00.000Z");
+      const host = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      expect(formatDocumentRotationBucket(now, "monthly", zone)).toBe(
+        formatDocumentRotationBucket(now, "monthly", host),
+      );
+    },
+  );
+});
+
 describe("normalizeRetainTags", () => {
   it("trims, deduplicates, and preserves order for string arrays", () => {
     expect(
@@ -583,6 +624,56 @@ describe("inline retain tag helpers", () => {
 });
 
 describe("buildRetainRequest", () => {
+  it.each([
+    ["weekly", ":2026-W49"],
+    ["monthly", ":2026-12"],
+    ["none", ""],
+    [undefined, ""],
+  ] as const)(
+    "uses the configured %s document ID in append mode",
+    (rotation, suffix) => {
+      const sessionKey = "agent:main:main";
+      const request = buildRetainRequest(
+        "hello world",
+        2,
+        { sessionKey },
+        rotation === undefined ? {} : { retainDocumentRotation: rotation },
+        Date.parse("2026-12-04T00:00:00.000Z"),
+        { appendSupported: true, timeZone: "UTC", turnIndex: 1 },
+      );
+
+      expect(request.documentId).toBe(`openclaw:${sessionKey}${suffix}`);
+      expect(request.updateMode).toBe("append");
+    },
+  );
+
+  it.each([
+    ["weekly", { appendSupported: false }],
+    ["weekly", {}],
+    ["monthly", { appendSupported: false }],
+    ["monthly", {}],
+  ] as const)(
+    "preserves legacy document IDs for %s with %j",
+    (retainDocumentRotation, options) => {
+      const sessionKey = "agent:main:main";
+      for (const retentionScope of ["turn", "window"] as const) {
+        const request = buildRetainRequest(
+          "hello world",
+          2,
+          { sessionKey },
+          { retainDocumentRotation },
+          Date.parse("2026-12-04T00:00:00.000Z"),
+          { ...options, retentionScope, turnIndex: 4 },
+        );
+
+        expect(request.documentId).toBe(
+          `openclaw:${sessionKey}:${retentionScope}:${getDocumentIdBootToken()}:000004`,
+        );
+        expect(request.updateMode).toBeUndefined();
+      }
+    },
+  );
+
   it("uses session-scoped doc id + update_mode=append when API supports it", () => {
     const request = buildRetainRequest(
       "hello world",
@@ -2918,6 +3009,20 @@ function makeApi(rawConfig: Record<string, unknown>): OpenClawPluginApi {
     },
   } as unknown as OpenClawPluginApi;
 }
+
+describe("getPluginConfig — retain document rotation", () => {
+  it.each([
+    [{ retainDocumentRotation: "weekly" }, "weekly"],
+    [{ retainDocumentRotation: "monthly" }, "monthly"],
+    [{ retainDocumentRotation: "none" }, "none"],
+    [{ retainDocumentRotation: "daily" }, "none"],
+    [{}, "none"],
+  ] as const)("normalizes %j to %s", (config, expected) => {
+    expect(getPluginConfig(makeApi(config)).retainDocumentRotation).toBe(
+      expected,
+    );
+  });
+});
 
 describe("getPluginConfig — retainQueue whitelist (#1443)", () => {
   it("passes retainQueuePath through when set to a non-empty string", () => {
