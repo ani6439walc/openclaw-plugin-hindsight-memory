@@ -12,9 +12,9 @@ const QUESTIONS = {
   [QUESTION_KEY]: {
     type: "boolean",
     instructions:
-      "Should the assistant search long-term memory from earlier sessions before answering the latest user message?",
+      "Should the assistant search long-term memory for information missing from recentTurns before answering the latest user message?",
     criteria: {
-      true: "Answering requires user-specific facts, personal preferences, people, routines, private setup/hosts/accounts, or earlier-session history/decisions that are NOT already stated in recentTurns.",
+      true: "Answering requires user-specific facts, personal preferences, people, routines, private setup/hosts/accounts, or prior history/decisions that are NOT already stated in recentTurns.",
       false:
         "Pure casual chitchat, greetings, emotional small talk, generic self-contained tasks, or short confirmations/approvals/continuations of an immediate action whose details are already present in recentTurns.",
     },
@@ -121,7 +121,7 @@ export async function evaluateRecallDecision(
         {
           ...options,
           purpose: "hindsight.auto_recall_gate",
-          rubricVersion: "2",
+          rubricVersion: "3",
           signal,
           assertCurrent:
             assertCurrent &&
