@@ -80,33 +80,57 @@ event stream.
 
 ### Recall progress event contract
 
-Events use stream `plugin:hindsight-memory` and the host's `runId` and
-`sessionKey` envelope fields. Emission requires a hook context `runId`. The host
+Decision, recall, and summary events use stream `plugin:hindsight-memory` and
+the host's `runId` and optional `sessionKey` envelope fields. Emission requires a
+hook context `runId`. All stages in one hook invocation share a UUID
+`recallId`. The host
 SDK emitter works inside agent-scoped prompt hooks, where the registration API
 method `api.agent.events.emitAgentEvent` can return `global side effects disabled`.
-Expired hook invocations do not emit events.
+Expired hook invocations do not emit events. The event payloads contain routing
+identifiers, status, and metrics. User text, queries, bank IDs, memory content,
+and raw provider errors stay out of the event stream.
 
-The `hindsight-memory.recall` event payload contains:
+The `hindsight-memory.recall` event payload contains the following fields.
 
-| Field         | Meaning                                                                                                          |
-| ------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `kind`        | Always `hindsight-memory.recall`.                                                                                |
-| `pluginId`    | Plugin ID (`hindsight-memory`).                                                                                  |
-| `recallId`    | A unique ID for each hook invocation that starts recall.                                                         |
-| `sessionKey`  | Session routing key, when available.                                                                             |
-| `state`       | `started`, followed by at most one terminal state: `completed`, `failed`, `cancelled`, or `skipped`.             |
-| `durationMs`  | Terminal events only: elapsed milliseconds since `started`, including client initialization and readiness waits. |
-| `resultCount` | Completed events only: number of retrieved results, including zero.                                              |
-| `reason`      | Failure: `timeout` or `error`; cancellation: `service_stopped`; skipped after starting: `client_unavailable`.    |
+| Field         | Meaning                                                                                                                |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `kind`        | Always `hindsight-memory.recall`.                                                                                      |
+| `pluginId`    | Plugin ID (`hindsight-memory`).                                                                                        |
+| `recallId`    | UUID shared by the invocation's Decision, recall, and summary events.                                                  |
+| `sessionKey`  | Session routing key, when available.                                                                                   |
+| `state`       | `started` can be followed by `completed`, `failed`, `cancelled`, or `skipped`. Length-floor skips emit only `skipped`. |
+| `durationMs`  | Elapsed milliseconds for a terminal event, including client readiness and initialization. Zero for length-floor skips. |
+| `resultCount` | Completed events only: number of retrieved results, including zero.                                                    |
+| `reason`      | Failures use `timeout` or `error`. Cancellation uses `service_stopped`. A skip uses one of the codes below.            |
+
+- `below_min_chars` indicates the cleaned request is shorter than `decision.minChars` with Decision enabled.
+- `below_min_trigger_chars` indicates the cleaned request is shorter than `minTriggerChars` with Decision disabled.
+- `client_unavailable` indicates the Hindsight client was unavailable after recall started.
+
+The `hindsight-memory.decision` payload shares `pluginId`, `recallId`, and the
+optional `sessionKey` with the recall payload. A Decision evaluation emits
+`started` and can emit one terminal event with its elapsed `durationMs`.
+
+| Terminal state | Outcome    | Other fields                                                                                                                                        |
+| -------------- | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `completed`    | `allow`    | Finite `probability` and `threshold` in `[0, 1]`. The probability meets or exceeds the threshold.                                                   |
+| `completed`    | `skip`     | The same numeric fields, with `reason: "below_threshold"`.                                                                                          |
+| `completed`    | `fallback` | `reason` is `timeout`, `unavailable`, `error`, `invalid`, or `missing_runtime`. `fallbackAction` is `skip` or `recall`, based on `minTriggerChars`. |
+| `cancelled`    |            | `reason` is `service_stopped` or `timeout` (the hook budget expired).                                                                               |
+
+A missing Decision runtime or agent identity emits a single `completed` fallback
+with `durationMs: 0`. Recall after an allow or a fallback of `recall` uses the same
+`recallId`. A host cancellation or loss of hook or audience authority can leave
+the `started` event as the last Decision event.
 
 When summarization runs, `hindsight-memory.summary` events share the same
 `recallId`. Each terminal summary event reports the summary stage duration in
 `durationMs` and the elapsed time since recall started in `totalDurationMs`,
 including when the summary fails or is cancelled.
 
-Provider/session filters, disabled automatic recall, and other prechecks that
-return before recall starts emit no events. Correlate events by `recallId` and
-reject stale run/session events; do not infer recall success from silence.
+Filtered sessions, missing authorized identity, empty or metadata-only requests,
+and operational noise emit no events. Correlate events by `recallId` and discard
+stale run or session events. A `completed` recall event confirms retrieval.
 
 ### Manual configuration (without the wizard)
 
@@ -210,7 +234,7 @@ Optional settings in `~/.openclaw/openclaw.json` under `plugins.entries.hindsigh
 | `recallTopK`               | —                              | Max number of memories to inject per turn. Applied after API response as a hard cap.                                                                                                                                                                                                                             |
 | `recallContextTurns`       | `1`                            | Number of user turns to include when composing recall query context. `1` keeps latest-message-only behavior.                                                                                                                                                                                                     |
 | `minTriggerChars`          | `5`                            | Minimum cleaned current query length for automatic recall, before conversation context is added. Positive integer, counted in JavaScript UTF-16 code units (most Chinese characters count as one). Set to `1` to allow single-character requests; empty and operational inputs remain excluded.                  |
-| `decisionGate`             | —                              | Optional [Decision gate](#gate-automatic-recall-with-a-decision-model) for automatic recall.                                                                                                                                                                                                                     |
+| `decision`                 | —                              | Optional [Decision gate](#gate-automatic-recall-with-a-decision-model) for automatic recall.                                                                                                                                                                                                                     |
 | `recallMaxQueryChars`      | `800`                          | Maximum character length for the composed recall query before calling recall.                                                                                                                                                                                                                                    |
 | `recallPromptPreamble`     | built-in string                | Optional introduction for raw memories and summaries. A successful summary also includes the citation lookup hint.                                                                                                                                                                                               |
 | `recallInjectionPosition`  | `"user"`                       | Where to inject recalled memories: `user` places them before the user message and preserves the system prompt cache; `prepend` and `append` place them at the start or end of the system prompt.                                                                                                                 |
@@ -273,7 +297,7 @@ Unset options are not sent — existing behaviour is unchanged when you only con
 
 ### Gate automatic recall with a Decision model
 
-Set `decisionGate.enabled` in the Hindsight plugin's `config` to let OpenClaw's
+Set `decision.enabled` in the Hindsight plugin's `config` to let OpenClaw's
 Decision model judge whether the current request needs long-term memory. OpenClaw
 selects the owning agent's effective `decisionModel`. For example, with the
 TypeSafe provider configured, you can use this configuration fragment.
@@ -283,19 +307,19 @@ TypeSafe provider configured, you can use this configuration fragment.
   "agents": { "defaults": { "decisionModel": "typesafe/jev-latest" } },
   "plugins": {
     "entries": {
-      "hindsight-memory": { "config": { "decisionGate": { "enabled": true } } }
+      "hindsight-memory": { "config": { "decision": { "enabled": true } } }
     }
   }
 }
 ```
 
-| Setting                     | Default | Behavior                                                                                                                                    |
-| --------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `decisionGate.enabled`      | `false` | Use Decision to gate eligible automatic recall. With the gate disabled, `minTriggerChars` alone sets the minimum length.                    |
-| `decisionGate.threshold`    | `0.5`   | Recall when the Boolean `probabilityTrue` is at least this value. Accepts a finite number from `0` to `1`.                                  |
-| `decisionGate.timeoutMs`    | `1500`  | Decision budget in milliseconds, capped by the remaining prompt hook budget. Accepts an integer from `100` to `30000`.                      |
-| `decisionGate.minChars`     | `2`     | Skip shorter cleaned requests before calling Decision, even when prior context is present. Accepts a positive integer in UTF-16 code units. |
-| `decisionGate.contextTurns` | `2`     | Include up to this many preceding user or assistant messages. Accepts an integer from `0` to `5`. Set `0` to send only the current request. |
+| Setting                 | Default | Behavior                                                                                                                                    |
+| ----------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `decision.enabled`      | `false` | Use Decision to gate eligible automatic recall. With the gate disabled, `minTriggerChars` alone sets the minimum length.                    |
+| `decision.threshold`    | `0.5`   | Recall when the Boolean `probabilityTrue` is at least this value. Accepts a finite number from `0` to `1`.                                  |
+| `decision.timeoutMs`    | `1500`  | Decision budget in milliseconds, capped by the remaining prompt hook budget. Accepts an integer from `100` to `30000`.                      |
+| `decision.minChars`     | `2`     | Skip shorter cleaned requests before calling Decision, even when prior context is present. Accepts a positive integer in UTF-16 code units. |
+| `decision.contextTurns` | `2`     | Include up to this many preceding user or assistant messages. Accepts an integer from `0` to `5`. Set `0` to send only the current request. |
 
 The selected provider receives the sanitized current request (up to 4,000 UTF-16
 code units) and the selected recent messages (up to 500 code units each). The gate
@@ -303,10 +327,11 @@ filters internal and operational turns, tool blocks, and injected memory context
 `recallContextTurns` separately controls the query sent to Hindsight after the gate
 allows recall.
 
-A short follow-up such as `京都` can pass the gate. A low probability skips recall
-without emitting recall progress events. If Decision is unavailable, times out,
-fails, or returns an invalid answer, automatic recall falls back to
-`minTriggerChars` while the prompt hook and its audience are still current.
+A short follow-up such as `京都` can pass the gate. A low probability produces a
+Decision skip. If Decision is unavailable, times out, fails, or returns an
+invalid answer, automatic recall falls back to `minTriggerChars` while the prompt
+hook and its audience are still current. The plugin schema accepts `decision`
+as the setting name.
 
 ### Summarize automatic recall
 
