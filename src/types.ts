@@ -78,7 +78,6 @@ export interface DecisionConfig {
   threshold?: number;
   timeoutMs?: number;
   minChars?: number;
-  contextTurns?: number;
 }
 
 export interface PluginConfig {

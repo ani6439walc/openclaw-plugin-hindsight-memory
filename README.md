@@ -313,19 +313,23 @@ TypeSafe provider configured, you can use this configuration fragment.
 }
 ```
 
-| Setting                 | Default | Behavior                                                                                                                                    |
-| ----------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `decision.enabled`      | `false` | Use Decision to gate eligible automatic recall. With the gate disabled, `minTriggerChars` alone sets the minimum length.                    |
-| `decision.threshold`    | `0.5`   | Recall when the Boolean `probabilityTrue` is at least this value. Accepts a finite number from `0` to `1`.                                  |
-| `decision.timeoutMs`    | `1500`  | Decision budget in milliseconds, capped by the remaining prompt hook budget. Accepts an integer from `100` to `30000`.                      |
-| `decision.minChars`     | `2`     | Skip shorter cleaned requests before calling Decision, even when prior context is present. Accepts a positive integer in UTF-16 code units. |
-| `decision.contextTurns` | `2`     | Include up to this many preceding user or assistant messages. Accepts an integer from `0` to `5`. Set `0` to send only the current request. |
+| Setting              | Default | Behavior                                                                                                                                    |
+| -------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `decision.enabled`   | `false` | Use Decision to gate eligible automatic recall. With the gate disabled, `minTriggerChars` alone sets the minimum length.                    |
+| `decision.threshold` | `0.5`   | Recall when the Boolean `probabilityTrue` is at least this value. Accepts a finite number from `0` to `1`.                                  |
+| `decision.timeoutMs` | `1500`  | Decision budget in milliseconds, capped by the remaining prompt hook budget. Accepts an integer from `100` to `30000`.                      |
+| `decision.minChars`  | `2`     | Skip shorter cleaned requests before calling Decision, even when prior context is present. Accepts a positive integer in UTF-16 code units. |
 
-The selected provider receives the sanitized current request (up to 4,000 UTF-16
-code units) and the selected recent messages (up to 500 code units each). The gate
-filters internal and operational turns, tool blocks, and injected memory context.
-`recallContextTurns` separately controls the query sent to Hindsight after the gate
-allows recall.
+Decision reuses the plugin's outer `recallContextTurns` and `recallRoles`
+settings. The default `recallContextTurns: 1` sends only the current request.
+Set `recallContextTurns: 3`, for example, to include messages from up to three
+preceding user turns. Decision uses only the `user` and `assistant` roles
+selected by `recallRoles`, which defaults to both. It filters internal and
+operational turns, tool blocks, and injected memory context.
+
+The provider receives up to 4,000 UTF-16 code units in `latestUserMessage` and
+up to 1,000 per message in `recentTurns`, with a 6,000-code-unit total for
+`recentTurns`. The newest messages get priority within that budget.
 
 A short follow-up such as `京都` can pass the gate. A low probability produces a
 Decision skip. If Decision is unavailable, times out, fails, or returns an

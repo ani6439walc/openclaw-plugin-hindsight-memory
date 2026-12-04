@@ -32,6 +32,7 @@ import { compileSessionPatterns } from "./session-patterns.js";
 import { normalizeMemoryScope, shouldSkipSession } from "./session-scope.js";
 import {
   DECISION_CONTEXT_MAX_CHARS,
+  DECISION_CONTEXT_MAX_TOTAL_CHARS,
   evaluateRecallDecision,
   resolveDecisionConfig,
   waitForAbortableWork,
@@ -2769,32 +2770,54 @@ export function filterInternalAndOperationalTurns<T extends OpenClawMessage>(
 }
 
 function collectDecisionContext(
-  messages: OpenClawMessage[],
+  conversation: OpenClawMessage[],
   latestUserMessage: string,
-  limit: number,
+  recallContextTurns: number,
+  allowedRoles: DecisionContextTurn["role"][],
 ): DecisionContextTurn[] {
+  const cleanText = (message: OpenClawMessage) =>
+    isInternalOrOperationalTurnMessage(message)
+      ? null
+      : extractRecallQuery(extractMessageText(message.content), undefined, 1);
+
+  let priorMessages = conversation;
+  // Remove the current request before counting preceding user turns.
+  for (let index = conversation.length - 1; index >= 0; index--) {
+    const message = conversation[index];
+    if (message?.role !== "user" && message?.role !== "assistant") continue;
+    const text = cleanText(message);
+    if (!text) continue;
+    if (message.role === "user" && text === latestUserMessage) {
+      priorMessages = [
+        ...conversation.slice(0, index),
+        ...conversation.slice(index + 1),
+      ];
+    }
+    break;
+  }
+
+  const contextualMessages: OpenClawMessage[] = sliceLastTurnsByUserBoundary(
+    priorMessages,
+    recallContextTurns,
+  );
   const recent: DecisionContextTurn[] = [];
-  let isLastText = true;
+  let remainingChars = DECISION_CONTEXT_MAX_TOTAL_CHARS;
   for (
-    let index = messages.length - 1;
-    index >= 0 && recent.length < limit;
+    let index = contextualMessages.length - 1;
+    index >= 0 && remainingChars > 0;
     index--
   ) {
-    const message = messages[index];
+    const message = contextualMessages[index];
     const role = message?.role;
     if (role !== "user" && role !== "assistant") continue;
-    if (isInternalOrOperationalTurnMessage(message)) continue;
-    const text = extractRecallQuery(
-      extractMessageText(message.content),
-      undefined,
-      1,
+    if (!allowedRoles.includes(role)) continue;
+    const text = cleanText(message)?.slice(
+      0,
+      Math.min(DECISION_CONTEXT_MAX_CHARS, remainingChars),
     );
     if (!text) continue;
-    // Some hosts include the current request as the last text message.
-    if (!(isLastText && role === "user" && text === latestUserMessage)) {
-      recent.push({ role, text: text.slice(0, DECISION_CONTEXT_MAX_CHARS) });
-    }
-    isLastText = false;
+    recent.push({ role, text });
+    remainingChars -= text.length;
   }
   return recent.reverse();
 }
@@ -4306,6 +4329,8 @@ function registerPlugin(api: OpenClawPluginApi) {
           );
           return cachedRunResult ?? undefined;
         }
+        const recallContextTurns = pluginConfig.recallContextTurns ?? 1;
+        const recallRoles = pluginConfig.recallRoles ?? ["user", "assistant"];
         let conversation: OpenClawMessage[] | undefined;
         if (decision.enabled) {
           const decisions = api.runtime?.decisions;
@@ -4318,18 +4343,21 @@ function registerPlugin(api: OpenClawPluginApi) {
           };
           let durationMs = 0;
           if (typeof decisions?.evaluate === "function" && agentId) {
-            if (decision.contextTurns > 0) {
+            const decisionRoles = recallRoles.filter(
+              (role) => role === "user" || role === "assistant",
+            );
+            let recentTurns: DecisionContextTurn[] = [];
+            if (recallContextTurns > 1 && decisionRoles.length > 0) {
               conversation = filterInternalAndOperationalTurns(
                 event.messages as OpenClawMessage[],
               );
+              recentTurns = collectDecisionContext(
+                conversation,
+                extracted,
+                recallContextTurns,
+                decisionRoles,
+              );
             }
-            const recentTurns = conversation
-              ? collectDecisionContext(
-                  conversation,
-                  extracted,
-                  decision.contextTurns,
-                )
-              : [];
             const remainingMs = remainingHookBudgetMs();
             if (remainingMs <= 0) return;
             const decisionStarted = Date.now();
@@ -4414,7 +4442,6 @@ function registerPlugin(api: OpenClawPluginApi) {
         debug(
           `[Hindsight] extractRecallQuery result length: ${extracted.length}`,
         );
-        const recallContextTurns = pluginConfig.recallContextTurns ?? 1;
         const recallMaxQueryChars = pluginConfig.recallMaxQueryChars ?? 800;
         const sessionMessages = event.messages;
         const messageCount = sessionMessages.length;
@@ -4426,13 +4453,14 @@ function registerPlugin(api: OpenClawPluginApi) {
             "[Hindsight] recallContextTurns > 1 but event.messages is empty — prior context unavailable at before_agent_start for this provider",
           );
         }
-        const recallRoles = pluginConfig.recallRoles ?? ["user", "assistant"];
         const composedPrompt = composeRecallQuery(
           extracted,
           conversation ??
-            filterInternalAndOperationalTurns(
-              sessionMessages as OpenClawMessage[],
-            ),
+            (recallContextTurns > 1
+              ? filterInternalAndOperationalTurns(
+                  sessionMessages as OpenClawMessage[],
+                )
+              : undefined),
           recallContextTurns,
           recallRoles,
         );
