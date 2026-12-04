@@ -331,11 +331,16 @@ The provider receives up to 4,000 UTF-16 code units in `latestUserMessage` and
 up to 1,000 per message in `recentTurns`, with a 6,000-code-unit total for
 `recentTurns`. The newest messages get priority within that budget.
 
-A short follow-up such as `京都` can pass the gate. A low probability produces a
-Decision skip. If Decision is unavailable, times out, fails, or returns an
-invalid answer, automatic recall falls back to `minTriggerChars` while the prompt
-hook and its audience are still current. The plugin schema accepts `decision`
-as the setting name.
+The Decision rubric asks whether answering requires long-term memory from
+earlier sessions. It treats short confirmations, approvals, and continuations
+of an immediate action as self-contained when `recentTurns` already supplies
+the details. A short follow-up such as `京都` can still pass the gate when it
+requires information from earlier sessions that is missing from `recentTurns`.
+
+A low probability produces a Decision skip. If Decision is unavailable, times
+out, fails, or returns an invalid answer, automatic recall falls back to
+`minTriggerChars` while the prompt hook and its audience are still current. The
+plugin schema accepts `decision` as the setting name.
 
 ### Summarize automatic recall
 
