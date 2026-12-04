@@ -314,6 +314,41 @@
         "description": "Minimum cleaned current query length in UTF-16 code units for automatic recall, before adding conversation context. Empty and operational inputs remain excluded.",
         "default": 5
       },
+      "decisionGate": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Use the agent's OpenClaw Decision model to gate automatic recall.",
+        "properties": {
+          "enabled": { "type": "boolean", "default": false },
+          "threshold": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "default": 0.5,
+            "description": "Minimum probabilityTrue required to recall."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 30000,
+            "default": 1500,
+            "description": "Decision timeout in milliseconds, capped by the remaining prompt hook budget."
+          },
+          "minChars": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 2,
+            "description": "Minimum cleaned current request length in UTF-16 code units before calling Decision."
+          },
+          "contextTurns": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 2,
+            "description": "Maximum number of preceding user or assistant messages sent as evidence."
+          }
+        }
+      },
       "recallMaxQueryChars": {
         "type": "integer",
         "minimum": 1,
@@ -581,6 +616,26 @@
     "minTriggerChars": {
       "label": "Minimum Trigger Characters",
       "placeholder": "5 (default)"
+    },
+    "decisionGate": { "label": "Automatic Recall Decision Gate" },
+    "decisionGate.enabled": {
+      "label": "Use Decision Model for Automatic Recall"
+    },
+    "decisionGate.threshold": {
+      "label": "Decision Probability Threshold",
+      "placeholder": "0.5 (default)"
+    },
+    "decisionGate.timeoutMs": {
+      "label": "Decision Timeout (ms)",
+      "placeholder": "1500 (default)"
+    },
+    "decisionGate.minChars": {
+      "label": "Minimum Characters for Decision",
+      "placeholder": "2 (default)"
+    },
+    "decisionGate.contextTurns": {
+      "label": "Decision Context Turns",
+      "placeholder": "2 (default), 0 to 5"
     },
     "recallMaxQueryChars": {
       "label": "Recall Max Query Chars",

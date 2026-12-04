@@ -2,7 +2,8 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "fs";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
-import { REGISTERED_KNOWLEDGE_TOOL_NAMES } from "./index.js";
+import { createJsonSchemaValidatorProvider } from "openclaw/plugin-sdk/json-schema-validator";
+import { getPluginConfig, REGISTERED_KNOWLEDGE_TOOL_NAMES } from "./index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const manifestPath = resolve(__dirname, "..", "openclaw.plugin.json");
@@ -83,4 +84,95 @@ describe("openclaw.plugin.json", () => {
     const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
     expect(manifest.contracts.tools).toEqual(REGISTERED_KNOWLEDGE_TOOL_NAMES);
   });
+});
+
+describe("decisionGate configuration", () => {
+  const { configSchema, uiHints } = JSON.parse(
+    readFileSync(manifestPath, "utf-8"),
+  );
+  const validator = createJsonSchemaValidatorProvider({
+    dialect: "draft7",
+    formats: new Map(),
+  }).getValidator(configSchema);
+  const defaults = {
+    enabled: false,
+    threshold: 0.5,
+    timeoutMs: 1500,
+    minChars: 2,
+    contextTurns: 2,
+  };
+
+  it("uses the same defaults in the SDK manifest and runtime", () => {
+    expect(validator.check({})).toBe(true);
+    expect(validator.check({ decisionGate: {} })).toBe(true);
+    expect(getPluginConfig({}).decisionGate).toEqual(defaults);
+    expect(
+      getPluginConfig({ pluginConfig: { decisionGate: {} } }).decisionGate,
+    ).toEqual(defaults);
+    for (const [key, value] of Object.entries(defaults)) {
+      expect(configSchema.properties.decisionGate.properties[key].default).toBe(
+        value,
+      );
+      expect(uiHints[`decisionGate.${key}`]?.label).toBeTypeOf("string");
+    }
+  });
+
+  it.each([
+    {
+      enabled: false,
+      threshold: 0,
+      timeoutMs: 100,
+      minChars: 1,
+      contextTurns: 0,
+    },
+    {
+      enabled: true,
+      threshold: 1,
+      timeoutMs: 30_000,
+      minChars: 15,
+      contextTurns: 5,
+    },
+  ])("accepts valid settings %j", (decisionGate) => {
+    expect(validator.check({ decisionGate })).toBe(true);
+    expect(
+      getPluginConfig({ pluginConfig: { decisionGate } }).decisionGate,
+    ).toEqual(decisionGate);
+  });
+
+  it.each([
+    ["enabled", "true"],
+    ["threshold", "0.5"],
+    ["threshold", -0.01],
+    ["threshold", 1.01],
+    ["threshold", NaN],
+    ["threshold", Infinity],
+    ["timeoutMs", 99],
+    ["timeoutMs", 30_001],
+    ["timeoutMs", 1500.5],
+    ["timeoutMs", "1500"],
+    ["minChars", 0],
+    ["minChars", 2.5],
+    ["minChars", "2"],
+    ["contextTurns", -1],
+    ["contextTurns", 6],
+    ["contextTurns", 1.5],
+    ["contextTurns", "2"],
+    ["unsupported", true],
+  ])(
+    "rejects %s=%s at the manifest and defaults invalid runtime values",
+    (key, value) => {
+      const pluginConfig = { decisionGate: { [key]: value } };
+      expect(validator.check(pluginConfig)).toBe(false);
+      expect(getPluginConfig({ pluginConfig }).decisionGate).toEqual(defaults);
+    },
+  );
+
+  it.each([null, false, 1, "enabled", []])(
+    "rejects non-object gate config %j",
+    (decisionGate) => {
+      const pluginConfig = { decisionGate };
+      expect(validator.check(pluginConfig)).toBe(false);
+      expect(getPluginConfig({ pluginConfig }).decisionGate).toEqual(defaults);
+    },
+  );
 });

@@ -73,6 +73,14 @@ export interface MemoryScope {
 
 export type RetainDocumentRotation = "none" | "weekly" | "monthly";
 
+export interface DecisionGateConfig {
+  enabled?: boolean;
+  threshold?: number;
+  timeoutMs?: number;
+  minChars?: number;
+  contextTurns?: number;
+}
+
 export interface PluginConfig {
   /** Automatic recall/retain are enabled unless excluded by these session-key globs. */
   scope?: MemoryScope;
@@ -153,6 +161,7 @@ export interface PluginConfig {
   recallContextTurns?: number; // Number of user turns to include in recall query context. Default: 1 (latest only)
   recallTimeoutMs?: number; // Timeout for auto-recall in milliseconds. Default: 10000
   minTriggerChars?: number; // Minimum cleaned current query length in UTF-16 code units. Positive integer; default: 5
+  decisionGate?: DecisionGateConfig;
   recallMaxQueryChars?: number; // Max chars for composed recall query. Default: 800
   recallPromptPreamble?: string; // Prompt preamble placed above recalled memories. Default: built-in guidance text.
   recallInjectionPosition?: "prepend" | "append" | "user"; // Where to inject recalled memories. 'user' = before user message (default, preserves system prompt cache), 'prepend' = start of system prompt, 'append' = end of system prompt.
