@@ -2,7 +2,7 @@ import type {
   DecisionBatch,
   DecisionRuntimeV1,
 } from "openclaw/plugin-sdk/decisions";
-import type { DecisionGateConfig } from "./types.js";
+import type { DecisionConfig } from "./types.js";
 
 export const DECISION_CONTEXT_MAX_CHARS = 500;
 const LATEST_MESSAGE_MAX_CHARS = 4000;
@@ -22,6 +22,13 @@ const QUESTIONS = {
 
 export type DecisionContextTurn = { role: "user" | "assistant"; text: string };
 
+export type RecallDecisionResult =
+  | { status: "ok"; probability: number }
+  | {
+      status: "fallback";
+      reason: "timeout" | "unavailable" | "error" | "invalid";
+    };
+
 function inRange(value: unknown, min: number, max: number): value is number {
   return (
     typeof value === "number" &&
@@ -40,9 +47,9 @@ function integerOrDefault(
   return inRange(value, min, max) && Number.isInteger(value) ? value : fallback;
 }
 
-export function resolveDecisionGate(
-  config: DecisionGateConfig | undefined,
-): Required<DecisionGateConfig> {
+export function resolveDecisionConfig(
+  config: DecisionConfig | undefined,
+): Required<DecisionConfig> {
   return {
     enabled: config?.enabled === true,
     threshold: inRange(config?.threshold, 0, 1) ? config.threshold : 0.5,
@@ -78,8 +85,12 @@ export async function evaluateRecallDecision(
     Parameters<DecisionRuntimeV1["evaluate"]>[1],
     "agentId" | "signal" | "timeoutMs" | "assertCurrent"
   >,
-): Promise<number | undefined> {
+): Promise<RecallDecisionResult> {
+  const assertCurrent = options.assertCurrent;
+  options.signal.throwIfAborted();
+  assertCurrent?.();
   const deadline = new AbortController();
+  const authority = new AbortController();
   const timer = setTimeout(
     () =>
       deadline.abort(
@@ -87,10 +98,15 @@ export async function evaluateRecallDecision(
       ),
     options.timeoutMs,
   );
-  const signal = AbortSignal.any([options.signal, deadline.signal]);
+  const signal = AbortSignal.any([
+    options.signal,
+    deadline.signal,
+    authority.signal,
+  ]);
+  let outcome: Awaited<ReturnType<DecisionRuntimeV1["evaluate"]>>;
   try {
     signal.throwIfAborted();
-    const outcome = await waitForAbortableWork(
+    outcome = await waitForAbortableWork(
       decisions.evaluate(
         {
           state: {
@@ -107,29 +123,46 @@ export async function evaluateRecallDecision(
           purpose: "hindsight.auto_recall_gate",
           rubricVersion: "1",
           signal,
+          assertCurrent:
+            assertCurrent &&
+            (() => {
+              try {
+                assertCurrent();
+              } catch (error) {
+                // Keep authority failures distinct even if the provider handles the exception.
+                authority.abort({ error });
+                throw error;
+              }
+            }),
         },
       ),
       signal,
     );
     signal.throwIfAborted();
-    const answer =
-      outcome?.status === "ok"
-        ? outcome.result?.answers?.[QUESTION_KEY]
-        : undefined;
-    if (answer?.type === "boolean" && inRange(answer.probabilityTrue, 0, 1)) {
-      return answer.probabilityTrue;
-    }
   } catch (error) {
     options.signal.throwIfAborted();
-    if (
-      !deadline.signal.aborted &&
-      error instanceof Error &&
-      error.name === "AbortError"
-    )
-      throw error;
-    // The gate's own deadline and provider failures use the legacy length check.
+    if (authority.signal.aborted) throw authority.signal.reason.error;
+    assertCurrent?.();
+    if (deadline.signal.aborted)
+      return { status: "fallback", reason: "timeout" };
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    return { status: "fallback", reason: "error" };
   } finally {
     clearTimeout(timer);
   }
-  return undefined;
+  assertCurrent?.();
+  if (outcome?.status === "unavailable" && typeof outcome.reason === "string") {
+    return {
+      status: "fallback",
+      reason: outcome.reason === "deadline" ? "timeout" : "unavailable",
+    };
+  }
+  const answer =
+    outcome?.status === "ok"
+      ? outcome.result?.answers?.[QUESTION_KEY]
+      : undefined;
+  if (answer?.type === "boolean" && inRange(answer.probabilityTrue, 0, 1)) {
+    return { status: "ok", probability: answer.probabilityTrue };
+  }
+  return { status: "fallback", reason: "invalid" };
 }

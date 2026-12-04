@@ -314,7 +314,7 @@
         "description": "Minimum cleaned current query length in UTF-16 code units for automatic recall, before adding conversation context. Empty and operational inputs remain excluded.",
         "default": 5
       },
-      "decisionGate": {
+      "decision": {
         "type": "object",
         "additionalProperties": false,
         "description": "Use the agent's OpenClaw Decision model to gate automatic recall.",
@@ -617,23 +617,23 @@
       "label": "Minimum Trigger Characters",
       "placeholder": "5 (default)"
     },
-    "decisionGate": { "label": "Automatic Recall Decision Gate" },
-    "decisionGate.enabled": {
+    "decision": { "label": "Automatic Recall Decision Gate" },
+    "decision.enabled": {
       "label": "Use Decision Model for Automatic Recall"
     },
-    "decisionGate.threshold": {
+    "decision.threshold": {
       "label": "Decision Probability Threshold",
       "placeholder": "0.5 (default)"
     },
-    "decisionGate.timeoutMs": {
+    "decision.timeoutMs": {
       "label": "Decision Timeout (ms)",
       "placeholder": "1500 (default)"
     },
-    "decisionGate.minChars": {
+    "decision.minChars": {
       "label": "Minimum Characters for Decision",
       "placeholder": "2 (default)"
     },
-    "decisionGate.contextTurns": {
+    "decision.contextTurns": {
       "label": "Decision Context Turns",
       "placeholder": "2 (default), 0 to 5"
     },

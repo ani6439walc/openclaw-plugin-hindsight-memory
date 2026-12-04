@@ -1,5 +1,5 @@
 import type {
-  DecisionGateConfig,
+  DecisionConfig,
   InputProvenance,
   MemoryAudience,
   OpenClawPluginApi,
@@ -33,9 +33,10 @@ import { normalizeMemoryScope, shouldSkipSession } from "./session-scope.js";
 import {
   DECISION_CONTEXT_MAX_CHARS,
   evaluateRecallDecision,
-  resolveDecisionGate,
+  resolveDecisionConfig,
   waitForAbortableWork,
   type DecisionContextTurn,
+  type RecallDecisionResult,
 } from "./recall-decision-gate.js";
 import {
   definePluginEntry,
@@ -3578,7 +3579,7 @@ export function getPluginConfig(
   api: Pick<OpenClawPluginApi, "pluginConfig">,
 ): PluginConfig & {
   minTriggerChars: number;
-  decisionGate: Required<DecisionGateConfig>;
+  decision: Required<DecisionConfig>;
 } {
   const config = (api.pluginConfig ?? {}) as PluginConfig;
 
@@ -3727,7 +3728,7 @@ export function getPluginConfig(
       config.minTriggerChars >= 1
         ? config.minTriggerChars
         : 5,
-    decisionGate: resolveDecisionGate(config.decisionGate),
+    decision: resolveDecisionConfig(config.decision),
     recallMaxQueryChars:
       typeof config.recallMaxQueryChars === "number" &&
       config.recallMaxQueryChars >= 1
@@ -4232,27 +4233,57 @@ function registerPlugin(api: OpenClawPluginApi) {
         // A present empty request means image-only input or continuation. Never
         // reconstruct it from history or runtime context in the prepared prompt.
         const currentRequest = event.currentUserMessage;
-        if (currentRequest !== undefined && !currentRequest.trim()) return;
-        const decisionGate = pluginConfig.decisionGate;
         const extracted = extractRecallQuery(
           currentRequest,
           currentRequest === undefined ? event.prompt : undefined,
-          decisionGate.enabled
-            ? decisionGate.minChars
-            : pluginConfig.minTriggerChars,
+          1,
         );
-        if (!extracted) {
-          debug(
-            "[Hindsight] extractRecallQuery returned null, skipping recall",
-          );
+        if (!extracted || isEphemeralOperationalText(extracted)) return;
+
+        // Progress is best-effort telemetry and shares one ID across stages.
+        const hindsightMemoryRecallId = randomUUID();
+        const emitHindsightMemoryEvent = (
+          stage: "decision" | "recall" | "summary",
+          details: Record<string, unknown>,
+        ) => {
+          try {
+            if (!ctx?.runId) return;
+            ctx.hookInvocation?.assertActive();
+            if (stage === "decision") ctx.assertMemoryAudienceCurrent?.();
+            const emitted = emitAgentEvent({
+              runId: ctx.runId,
+              stream: "plugin:hindsight-memory",
+              sessionKey: sessionKeyForCache,
+              data: {
+                kind: `hindsight-memory.${stage}`,
+                pluginId: "hindsight-memory",
+                recallId: hindsightMemoryRecallId,
+                ...(sessionKeyForCache === undefined
+                  ? {}
+                  : { sessionKey: sessionKeyForCache }),
+                ...details,
+              },
+            });
+            void Promise.resolve(emitted).catch(() => {});
+          } catch {
+            // Failed subscribers must not interrupt recall.
+          }
+        };
+        const decision = pluginConfig.decision;
+        const effectiveMinChars = decision.enabled
+          ? decision.minChars
+          : pluginConfig.minTriggerChars;
+        if (extracted.length < effectiveMinChars) {
+          emitHindsightMemoryEvent("recall", {
+            state: "skipped",
+            reason: decision.enabled
+              ? "below_min_chars"
+              : "below_min_trigger_chars",
+            durationMs: 0,
+          });
           return;
         }
-        if (isEphemeralOperationalText(extracted)) {
-          debug(
-            "[Hindsight] Recall query is operational/ephemeral noise, skipping recall",
-          );
-          return;
-        }
+
         // A host retry can prepare a different message or use a different model
         // within the same run. A summary is specific to both.
         const runRecallCacheKey = ctx?.runId?.trim()
@@ -4276,12 +4307,18 @@ function registerPlugin(api: OpenClawPluginApi) {
           return cachedRunResult ?? undefined;
         }
         let conversation: OpenClawMessage[] | undefined;
-        if (decisionGate.enabled) {
+        if (decision.enabled) {
           const decisions = api.runtime?.decisions;
           const agentId = resolvedCtxForRecall?.agentId;
-          let probability: number | undefined;
+          let result:
+            | RecallDecisionResult
+            | { status: "fallback"; reason: "missing_runtime" } = {
+            status: "fallback",
+            reason: "missing_runtime",
+          };
+          let durationMs = 0;
           if (typeof decisions?.evaluate === "function" && agentId) {
-            if (decisionGate.contextTurns > 0) {
+            if (decision.contextTurns > 0) {
               conversation = filterInternalAndOperationalTurns(
                 event.messages as OpenClawMessage[],
               );
@@ -4290,46 +4327,85 @@ function registerPlugin(api: OpenClawPluginApi) {
               ? collectDecisionContext(
                   conversation,
                   extracted,
-                  decisionGate.contextTurns,
+                  decision.contextTurns,
                 )
               : [];
             const remainingMs = remainingHookBudgetMs();
             if (remainingMs <= 0) return;
             const decisionStarted = Date.now();
+            const decisionDurationMs = () =>
+              Math.max(0, Date.now() - decisionStarted);
+            const cancelDecision = () =>
+              emitHindsightMemoryEvent("decision", {
+                state: "cancelled",
+                reason: "service_stopped",
+                durationMs: decisionDurationMs(),
+              });
             try {
               assertCurrent();
-              probability = await evaluateRecallDecision(
+              recallController.signal.addEventListener(
+                "abort",
+                cancelDecision,
+                { once: true },
+              );
+              emitHindsightMemoryEvent("decision", { state: "started" });
+              assertCurrent();
+              result = await evaluateRecallDecision(
                 decisions,
                 extracted,
                 recentTurns,
                 {
                   agentId,
-                  timeoutMs: Math.min(decisionGate.timeoutMs, remainingMs),
+                  timeoutMs: Math.min(decision.timeoutMs, remainingMs),
                   signal: recallController.signal,
                   assertCurrent,
                 },
               );
               assertCurrent();
             } catch {
-              return; // The service, hook invocation, or audience was cancelled.
-            }
-            if (remainingHookBudgetMs() <= 0) return;
-            if (
-              probability !== undefined &&
-              probability < decisionGate.threshold
-            ) {
-              debug(
-                `[Hindsight] Decision gate skipped recall (probability=${probability}, durationMs=${Date.now() - decisionStarted})`,
+              return;
+            } finally {
+              recallController.signal.removeEventListener(
+                "abort",
+                cancelDecision,
               );
+            }
+            durationMs = decisionDurationMs();
+            if (remainingHookBudgetMs() <= 0) {
+              emitHindsightMemoryEvent("decision", {
+                state: "cancelled",
+                reason: "timeout",
+                durationMs,
+              });
               return;
             }
           }
-          if (
-            probability === undefined &&
-            extracted.length < pluginConfig.minTriggerChars
-          ) {
-            return;
+          if (result.status === "ok") {
+            const belowThreshold = result.probability < decision.threshold;
+            emitHindsightMemoryEvent("decision", {
+              state: "completed",
+              outcome: belowThreshold ? "skip" : "allow",
+              ...(belowThreshold && { reason: "below_threshold" }),
+              probability: result.probability,
+              threshold: decision.threshold,
+              durationMs,
+            });
+            if (belowThreshold) return;
+          } else {
+            const fallbackAction =
+              extracted.length < pluginConfig.minTriggerChars
+                ? "skip"
+                : "recall";
+            emitHindsightMemoryEvent("decision", {
+              state: "completed",
+              outcome: "fallback",
+              reason: result.reason,
+              fallbackAction,
+              durationMs,
+            });
+            if (fallbackAction === "skip") return;
           }
+          assertCurrent();
           // Another hook invocation for this run may have finished during Decision.
           if (runRecallCacheKey && recallResultByRunId.has(runRecallCacheKey)) {
             return recallResultByRunId.get(runRecallCacheKey) ?? undefined;
@@ -4371,42 +4447,15 @@ function registerPlugin(api: OpenClawPluginApi) {
           prompt = prompt.substring(0, recallMaxQueryChars);
         }
 
-        // Progress is best-effort telemetry, never a dependency of memory recall.
-        const hindsightMemoryRecallId = randomUUID();
         let stage: "recall" | "summary" = "recall";
         const recallStartedAt = Date.now();
         let stageStarted = recallStartedAt;
         let stageFinished = false;
-        const emitHindsightMemoryProgress = (
-          details: Record<string, unknown>,
-        ) => {
-          try {
-            if (!ctx?.runId) return;
-            ctx.hookInvocation?.assertActive();
-            const emitted = emitAgentEvent({
-              runId: ctx.runId,
-              stream: "plugin:hindsight-memory",
-              sessionKey: sessionKeyForCache,
-              data: {
-                kind: `hindsight-memory.${stage}`,
-                pluginId: "hindsight-memory",
-                recallId: hindsightMemoryRecallId,
-                ...(sessionKeyForCache === undefined
-                  ? {}
-                  : { sessionKey: sessionKeyForCache }),
-                ...details,
-              },
-            });
-            void Promise.resolve(emitted).catch(() => {});
-          } catch {
-            // Failed subscribers must not interrupt recall.
-          }
-        };
         finishStage = (terminal) => {
           if (stageFinished) return;
           stageFinished = true;
           const finishedAt = Date.now();
-          emitHindsightMemoryProgress({
+          emitHindsightMemoryEvent(stage, {
             ...terminal,
             durationMs: Math.max(0, finishedAt - stageStarted),
             ...(stage === "summary" && {
@@ -4414,7 +4463,7 @@ function registerPlugin(api: OpenClawPluginApi) {
             }),
           });
         };
-        emitHindsightMemoryProgress({ state: "started" });
+        emitHindsightMemoryEvent(stage, { state: "started" });
         recallController?.signal.addEventListener("abort", cancelStage, {
           once: true,
         });
@@ -4458,7 +4507,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           return;
         }
 
-        if (!decisionGate.enabled) {
+        if (!decision.enabled) {
           debug(
             `[Hindsight] Auto-recall for bank ${bankId}, full query:\n---\n${prompt}\n---`,
           );
@@ -4555,7 +4604,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           stage = "summary";
           stageStarted = Date.now();
           stageFinished = false;
-          emitHindsightMemoryProgress({ state: "started" });
+          emitHindsightMemoryEvent(stage, { state: "started" });
           // The host expires the whole hook, including client setup and recall.
           // Reserve time to return raw evidence if the summary is late.
           const remainingMs = remainingHookBudgetMs() - 250;

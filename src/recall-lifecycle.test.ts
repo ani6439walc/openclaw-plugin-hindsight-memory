@@ -152,8 +152,8 @@ describe("automatic recall service lifecycle", () => {
     );
   }
 
-  async function configureDecisionGate(
-    decisionGate: PluginConfig["decisionGate"],
+  async function configureDecision(
+    decision: PluginConfig["decision"],
     evaluate?: DecisionRuntimeV1["evaluate"],
     hookTimeoutMs?: number,
   ) {
@@ -172,7 +172,7 @@ describe("automatic recall service lifecycle", () => {
                 },
               },
             },
-      pluginConfig: { ...api.pluginConfig, decisionGate },
+      pluginConfig: { ...api.pluginConfig, decision },
       runtime: evaluate ? { decisions: { evaluate } } : undefined,
     } as OpenClawPluginApi;
     plugin.register!(api);
@@ -194,24 +194,68 @@ describe("automatic recall service lifecycle", () => {
   }
 
   it.each([undefined, { enabled: false }])(
-    "uses the legacy length threshold with gate %j",
-    async (gate) => {
+    "uses the legacy length threshold with Decision config %j",
+    async (decision) => {
       const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>();
-      const recall = await configureDecisionGate(gate, evaluate);
+      const recall = await configureDecision(decision, evaluate);
       expect(await runDecisionTurn("abcd")).toBeUndefined();
+      expect(emit.mock.calls.map(([e]) => e.data)).toEqual([
+        {
+          kind: "hindsight-memory.recall",
+          pluginId: "hindsight-memory",
+          recallId: expect.any(String),
+          sessionKey: ctx.sessionKey,
+          state: "skipped",
+          reason: "below_min_trigger_chars",
+          durationMs: 0,
+        },
+      ]);
       expect(await runDecisionTurn("abcde")).toBeDefined();
       expect(recall).toHaveBeenCalledTimes(1);
       expect(evaluate).not.toHaveBeenCalled();
     },
   );
 
-  it("skips empty, short, metadata-only and operational requests before Decision", async () => {
+  it("emits one skip for a cleaned request below decision.minChars", async () => {
     const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>();
-    const recall = await configureDecisionGate({ enabled: true }, evaluate);
+    const recall = await configureDecision(
+      { enabled: true, minChars: 3 },
+      evaluate,
+    );
+    expect(await runDecisionTurn("  京都  ")).toBeUndefined();
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(recall).not.toHaveBeenCalled();
+    expect(emit.mock.calls.map(([e]) => e.data)).toEqual([
+      {
+        kind: "hindsight-memory.recall",
+        pluginId: "hindsight-memory",
+        recallId: expect.any(String),
+        sessionKey: ctx.sessionKey,
+        state: "skipped",
+        reason: "below_min_chars",
+        durationMs: 0,
+      },
+    ]);
+  });
+
+  it("silently skips blank, metadata-only, operational and excluded requests", async () => {
+    const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>();
+    api.pluginConfig = {
+      ...api.pluginConfig,
+      scope: {
+        ...api.pluginConfig?.scope,
+        skipRecallSessions: ["agent:main:excluded"],
+      },
+    };
+    const recall = await configureDecision(
+      { enabled: true, minChars: 100 },
+      evaluate,
+    );
     for (const input of [
       "",
-      "  嗯  ",
+      "  ",
       "Conversation info (untrusted metadata):",
+      "Child completion results:",
       "[Subagent Context] Internal status",
     ]) {
       expect(
@@ -220,6 +264,11 @@ describe("automatic recall service lifecycle", () => {
         ]),
       ).toBeUndefined();
     }
+    expect(
+      await runDecisionTurn("京都", [], {
+        sessionKey: "agent:main:excluded",
+      }),
+    ).toBeUndefined();
     expect(evaluate).not.toHaveBeenCalled();
     expect(recall).not.toHaveBeenCalled();
     expect(emit).not.toHaveBeenCalled();
@@ -231,7 +280,7 @@ describe("automatic recall service lifecycle", () => {
       .mockResolvedValue(
         decisionAnswer({ type: "boolean", probabilityTrue: 0.7 }),
       );
-    const recall = await configureDecisionGate(
+    const recall = await configureDecision(
       { enabled: true, threshold: 0.7 },
       evaluate,
     );
@@ -263,10 +312,37 @@ describe("automatic recall service lifecycle", () => {
         signal: expect.any(AbortSignal),
       }),
     );
-    expect(emit.mock.calls.map(([event]) => event.data.state)).toEqual([
-      "started",
-      "completed",
+    const events = emit.mock.calls.map(([event]) => event);
+    expect(events.map(({ data }) => [data.kind, data.state])).toEqual([
+      ["hindsight-memory.decision", "started"],
+      ["hindsight-memory.decision", "completed"],
+      ["hindsight-memory.recall", "started"],
+      ["hindsight-memory.recall", "completed"],
     ]);
+    const recallId = events[0].data.recallId;
+    expect(recallId).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    expect(new Set(events.map(({ data }) => data.recallId))).toEqual(
+      new Set([recallId]),
+    );
+    expect(events[1]).toEqual({
+      runId: "test-run-2",
+      sessionKey: ctx.sessionKey,
+      stream: "plugin:hindsight-memory",
+      data: {
+        kind: "hindsight-memory.decision",
+        pluginId: "hindsight-memory",
+        recallId,
+        sessionKey: ctx.sessionKey,
+        state: "completed",
+        outcome: "allow",
+        probability: 0.7,
+        threshold: 0.7,
+        durationMs: expect.any(Number),
+      },
+    });
+    for (const privateValue of ["京都", "test-bank", "A fixture observation"]) {
+      expect(JSON.stringify(events)).not.toContain(privateValue);
+    }
   });
 
   it.each([1, 0])(
@@ -279,7 +355,7 @@ describe("automatic recall service lifecycle", () => {
           decisionAnswer({ type: "boolean", probabilityTrue: 1 }),
         )
         .mockReturnValueOnce(secondDecision.promise);
-      const recall = await configureDecisionGate({ enabled: true }, evaluate);
+      const recall = await configureDecision({ enabled: true }, evaluate);
       const first = runDecisionTurn("京都");
       const second = runDecisionTurn("京都");
       const injection = await first;
@@ -297,11 +373,25 @@ describe("automatic recall service lifecycle", () => {
       .mockResolvedValue(
         decisionAnswer({ type: "boolean", probabilityTrue: 0.49 }),
       );
-    const recall = await configureDecisionGate({ enabled: true }, evaluate);
+    const recall = await configureDecision({ enabled: true }, evaluate);
     expect(await runDecisionTurn("Good morning! How are you?")).toBeUndefined();
     expect(evaluate).toHaveBeenCalledTimes(1);
     expect(recall).not.toHaveBeenCalled();
-    expect(emit).not.toHaveBeenCalled();
+    const [started, completed] = emit.mock.calls.map(([e]) => e.data);
+    expect(emit).toHaveBeenCalledTimes(2);
+    expect(started).toMatchObject({
+      kind: "hindsight-memory.decision",
+      state: "started",
+    });
+    expect(completed).toStrictEqual({
+      ...started,
+      state: "completed",
+      outcome: "skip",
+      reason: "below_threshold",
+      probability: 0.49,
+      threshold: 0.5,
+      durationMs: expect.any(Number),
+    });
   });
 
   it("sends only bounded, sanitized user and assistant context in chronological order", async () => {
@@ -310,7 +400,7 @@ describe("automatic recall service lifecycle", () => {
       .mockResolvedValue(
         decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
       );
-    await configureDecisionGate({ enabled: true, contextTurns: 2 }, evaluate);
+    await configureDecision({ enabled: true, contextTurns: 2 }, evaluate);
     await runDecisionTurn("還有呢", [
       { role: "user", content: "Too old" },
       {
@@ -345,7 +435,7 @@ describe("automatic recall service lifecycle", () => {
       .mockResolvedValue(
         decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
       );
-    await configureDecisionGate({ enabled: true, contextTurns: 0 }, evaluate);
+    await configureDecision({ enabled: true, contextTurns: 0 }, evaluate);
     await runDecisionTurn("京都", [
       { role: "user", content: "Earlier question" },
     ]);
@@ -355,8 +445,9 @@ describe("automatic recall service lifecycle", () => {
   });
 
   it.each([
-    ["runtime missing", undefined],
+    ["missing runtime", "missing_runtime", undefined],
     [
+      "unavailable provider",
       "unavailable",
       () =>
         Promise.resolve({
@@ -364,19 +455,43 @@ describe("automatic recall service lifecycle", () => {
           reason: "not-configured",
         } as const),
     ],
-    ["throws", () => Promise.reject(new Error("Provider failed"))],
     [
-      "times out",
+      "provider deadline",
+      "timeout",
       () =>
-        Promise.reject(new DOMException("Provider deadline", "TimeoutError")),
+        Promise.resolve({ status: "unavailable", reason: "deadline" } as const),
     ],
-    ["missing answer", () => Promise.resolve(decisionAnswer(undefined))],
+    [
+      "provider error",
+      "error",
+      () => Promise.reject(new Error("sensitive provider error")),
+    ],
+    [
+      "provider TimeoutError",
+      "error",
+      () =>
+        Promise.reject(
+          new DOMException("sensitive provider error", "TimeoutError"),
+        ),
+    ],
+    [
+      "unexpected response",
+      "invalid",
+      () => Promise.resolve(undefined as never),
+    ],
+    [
+      "missing answer",
+      "invalid",
+      () => Promise.resolve(decisionAnswer(undefined)),
+    ],
     [
       "wrong answer type",
+      "invalid",
       () => Promise.resolve(decisionAnswer({ type: "score", score: 0 })),
     ],
     [
       "non-numeric probability",
+      "invalid",
       () =>
         Promise.resolve(
           decisionAnswer({ type: "boolean", probabilityTrue: "0.9" }),
@@ -384,6 +499,7 @@ describe("automatic recall service lifecycle", () => {
     ],
     [
       "out-of-range probability",
+      "invalid",
       () =>
         Promise.resolve(
           decisionAnswer({ type: "boolean", probabilityTrue: 1.1 }),
@@ -391,18 +507,48 @@ describe("automatic recall service lifecycle", () => {
     ],
     [
       "NaN probability",
+      "invalid",
       () =>
         Promise.resolve(
           decisionAnswer({ type: "boolean", probabilityTrue: NaN }),
         ),
     ],
   ] as const)(
-    "falls back to minTriggerChars when Decision %s",
-    async (_reason, evaluate) => {
-      const recall = await configureDecisionGate({ enabled: true }, evaluate);
-      expect(await runDecisionTurn("京都")).toBeUndefined();
-      expect(emit).not.toHaveBeenCalled();
-      expect(await runDecisionTurn("What did we decide?")).toBeDefined();
+    "reports the fallback to minTriggerChars for %s",
+    async (_label, reason, evaluate) => {
+      const recall = await configureDecision({ enabled: true }, evaluate);
+      for (const [text, fallbackAction] of [
+        ["京都", "skip"],
+        ["What did we decide?", "recall"],
+      ] as const) {
+        emit.mockClear();
+        expect(Boolean(await runDecisionTurn(text))).toBe(
+          fallbackAction === "recall",
+        );
+        const events = emit.mock.calls.map(([e]) => e.data);
+        const kindsAndStates = events.map((data) => [data.kind, data.state]);
+        expect(kindsAndStates).toEqual([
+          ...(evaluate ? [["hindsight-memory.decision", "started"]] : []),
+          ["hindsight-memory.decision", "completed"],
+          ...(fallbackAction === "recall"
+            ? [
+                ["hindsight-memory.recall", "started"],
+                ["hindsight-memory.recall", "completed"],
+              ]
+            : []),
+        ]);
+        expect(events[evaluate ? 1 : 0]).toStrictEqual({
+          kind: "hindsight-memory.decision",
+          pluginId: "hindsight-memory",
+          recallId: events[0].recallId,
+          sessionKey: ctx.sessionKey,
+          state: "completed",
+          outcome: "fallback",
+          reason,
+          fallbackAction,
+          durationMs: evaluate ? expect.any(Number) : 0,
+        });
+      }
       expect(recall).toHaveBeenCalledTimes(1);
     },
   );
@@ -411,7 +557,7 @@ describe("automatic recall service lifecycle", () => {
     const evaluate = vi
       .fn<DecisionRuntimeV1["evaluate"]>()
       .mockImplementation(() => new Promise<never>(() => {}));
-    const recall = await configureDecisionGate(
+    const recall = await configureDecision(
       { enabled: true, timeoutMs: 100 },
       evaluate,
     );
@@ -421,11 +567,20 @@ describe("automatic recall service lifecycle", () => {
         ["京都", false],
         ["What did we decide?", true],
       ] as const) {
+        emit.mockClear();
         const pending = runDecisionTurn(text);
         await vi.advanceTimersByTimeAsync(100);
         expect(Boolean(await pending)).toBe(allowed);
         expect(evaluate.mock.lastCall?.[1].signal.reason).toMatchObject({
           name: "TimeoutError",
+        });
+        expect(emit.mock.calls[1]?.[0].data).toMatchObject({
+          kind: "hindsight-memory.decision",
+          state: "completed",
+          outcome: "fallback",
+          reason: "timeout",
+          fallbackAction: allowed ? "recall" : "skip",
+          durationMs: 100,
         });
       }
       expect(recall).toHaveBeenCalledTimes(1);
@@ -434,20 +589,48 @@ describe("automatic recall service lifecycle", () => {
     }
   });
 
-  it("propagates service cancellation to Decision without falling back to recall", async () => {
-    const evaluate = vi
-      .fn<DecisionRuntimeV1["evaluate"]>()
-      .mockImplementation(() => new Promise<never>(() => {}));
-    const recall = await configureDecisionGate({ enabled: true }, evaluate);
-    const pending = runDecisionTurn("What did we decide?");
-    const signal = evaluate.mock.calls[0]?.[1].signal;
-    expect(signal?.aborted).toBe(false);
-    await service.stop();
-    expect(await pending).toBeUndefined();
-    expect(signal?.aborted).toBe(true);
-    expect(recall).not.toHaveBeenCalled();
-    expect(emit).not.toHaveBeenCalled();
-  });
+  it.each([true, false])(
+    "cancels Decision on service stop with audience current=%s",
+    async (audienceCurrentAtStop) => {
+      const result = deferred<DecisionOutcome>();
+      const evaluate = vi
+        .fn<DecisionRuntimeV1["evaluate"]>()
+        .mockReturnValue(result.promise);
+      const recall = await configureDecision({ enabled: true }, evaluate);
+      let audienceCurrent = true;
+      const pending = runDecisionTurn("What did we decide?", [], {
+        assertMemoryAudienceCurrent() {
+          if (!audienceCurrent) throw new Error("Audience expired");
+        },
+      });
+      const signal = evaluate.mock.calls[0]?.[1].signal;
+      expect(signal?.aborted).toBe(false);
+      audienceCurrent = audienceCurrentAtStop;
+      await service.stop();
+      expect(await pending).toBeUndefined();
+      expect(signal?.aborted).toBe(true);
+      result.resolve(decisionAnswer({ type: "boolean", probabilityTrue: 1 }));
+      await result.promise;
+      expect(recall).not.toHaveBeenCalled();
+      const events = emit.mock.calls.map(([e]) => e.data);
+      expect(events[0]).toMatchObject({
+        kind: "hindsight-memory.decision",
+        state: "started",
+      });
+      expect(events.slice(1)).toEqual(
+        audienceCurrentAtStop
+          ? [
+              {
+                ...events[0],
+                state: "cancelled",
+                reason: "service_stopped",
+                durationMs: expect.any(Number),
+              },
+            ]
+          : [],
+      );
+    },
+  );
 
   it("treats an AbortError from the runtime as cancellation", async () => {
     const evaluate = vi
@@ -455,8 +638,51 @@ describe("automatic recall service lifecycle", () => {
       .mockRejectedValue(
         new DOMException("Invocation cancelled", "AbortError"),
       );
-    const recall = await configureDecisionGate({ enabled: true }, evaluate);
+    const recall = await configureDecision({ enabled: true }, evaluate);
     expect(await runDecisionTurn("What did we decide?")).toBeUndefined();
+    expect(recall).not.toHaveBeenCalled();
+    expect(emit.mock.calls.map(([e]) => e.data)).toEqual([
+      expect.objectContaining({
+        kind: "hindsight-memory.decision",
+        state: "started",
+      }),
+    ]);
+  });
+
+  it("propagates an assertion failure reported by the Decision runtime", async () => {
+    let rejectNextAssertion = false;
+    const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>(
+      async (_batch, options) => {
+        rejectNextAssertion = true;
+        options.assertCurrent?.();
+        return decisionAnswer({ type: "boolean", probabilityTrue: 1 });
+      },
+    );
+    const recall = await configureDecision({ enabled: true }, evaluate);
+    expect(
+      await runDecisionTurn("What did we decide?", [], {
+        assertMemoryAudienceCurrent() {
+          if (!rejectNextAssertion) return;
+          rejectNextAssertion = false;
+          throw new Error("Audience expired during Decision");
+        },
+      }),
+    ).toBeUndefined();
+    expect(recall).not.toHaveBeenCalled();
+    expect(emit.mock.calls.map(([e]) => e.data)).toEqual([
+      expect.objectContaining({
+        kind: "hindsight-memory.decision",
+        state: "started",
+      }),
+    ]);
+  });
+
+  it("does not start Decision when the hook budget is already exhausted", async () => {
+    const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>();
+    const recall = await configureDecision({ enabled: true }, evaluate, 550);
+    vi.spyOn(performance, "now").mockReturnValue(550).mockReturnValueOnce(0);
+    expect(await runDecisionTurn("What did we decide?")).toBeUndefined();
+    expect(evaluate).not.toHaveBeenCalled();
     expect(recall).not.toHaveBeenCalled();
     expect(emit).not.toHaveBeenCalled();
   });
@@ -465,11 +691,7 @@ describe("automatic recall service lifecycle", () => {
     const evaluate = vi
       .fn<DecisionRuntimeV1["evaluate"]>()
       .mockImplementation(() => new Promise<never>(() => {}));
-    const recall = await configureDecisionGate(
-      { enabled: true },
-      evaluate,
-      550,
-    );
+    const recall = await configureDecision({ enabled: true }, evaluate, 550);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     const clock = vi
       .spyOn(performance, "now")
@@ -483,7 +705,18 @@ describe("automatic recall service lifecycle", () => {
       expect(await pending).toBeUndefined();
       expect(evaluate.mock.lastCall?.[1].signal.aborted).toBe(true);
       expect(recall).not.toHaveBeenCalled();
-      expect(emit).not.toHaveBeenCalled();
+      expect(emit.mock.calls.map(([e]) => e.data)).toEqual([
+        expect.objectContaining({
+          kind: "hindsight-memory.decision",
+          state: "started",
+        }),
+        expect.objectContaining({
+          kind: "hindsight-memory.decision",
+          state: "cancelled",
+          reason: "timeout",
+          durationMs: expect.any(Number),
+        }),
+      ]);
     } finally {
       clock.mockRestore();
       vi.useRealTimers();
@@ -497,7 +730,7 @@ describe("automatic recall service lifecycle", () => {
       const evaluate = vi
         .fn<DecisionRuntimeV1["evaluate"]>()
         .mockReturnValue(decision.promise);
-      const recall = await configureDecisionGate({ enabled: true }, evaluate);
+      const recall = await configureDecision({ enabled: true }, evaluate);
       let active = true;
       const assertCurrent = () => {
         if (!active) throw new Error("Authority expired");
@@ -516,9 +749,36 @@ describe("automatic recall service lifecycle", () => {
       decision.resolve({ status: "unavailable", reason: "disabled" });
       expect(await pending).toBeUndefined();
       expect(recall).not.toHaveBeenCalled();
-      expect(emit).not.toHaveBeenCalled();
+      expect(emit.mock.calls.map(([e]) => e.data)).toEqual([
+        expect.objectContaining({
+          kind: "hindsight-memory.decision",
+          state: "started",
+        }),
+      ]);
     },
   );
+
+  it("correlates Decision, recall, and summary with one recallId", async () => {
+    await enableSummary();
+    const evaluate = vi
+      .fn<DecisionRuntimeV1["evaluate"]>()
+      .mockResolvedValue(
+        decisionAnswer({ type: "boolean", probabilityTrue: 1 }),
+      );
+    await configureDecision({ enabled: true }, evaluate);
+    summarize.mockResolvedValue("Evidence [memory:fixture]");
+    expect(await runDecisionTurn("What did we decide?")).toBeDefined();
+    const events = emit.mock.calls.map(([e]) => e.data);
+    expect(events.map(({ kind, state }) => [kind, state])).toEqual([
+      ["hindsight-memory.decision", "started"],
+      ["hindsight-memory.decision", "completed"],
+      ["hindsight-memory.recall", "started"],
+      ["hindsight-memory.recall", "completed"],
+      ["hindsight-memory.summary", "started"],
+      ["hindsight-memory.summary", "completed"],
+    ]);
+    expect(new Set(events.map(({ recallId }) => recallId)).size).toBe(1);
+  });
 
   it("keeps raw recall by default, without running a summary stage", async () => {
     vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(

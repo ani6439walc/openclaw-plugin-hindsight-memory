@@ -86,7 +86,7 @@ describe("openclaw.plugin.json", () => {
   });
 });
 
-describe("decisionGate configuration", () => {
+describe("decision configuration", () => {
   const { configSchema, uiHints } = JSON.parse(
     readFileSync(manifestPath, "utf-8"),
   );
@@ -104,17 +104,25 @@ describe("decisionGate configuration", () => {
 
   it("uses the same defaults in the SDK manifest and runtime", () => {
     expect(validator.check({})).toBe(true);
-    expect(validator.check({ decisionGate: {} })).toBe(true);
-    expect(getPluginConfig({}).decisionGate).toEqual(defaults);
+    expect(validator.check({ decision: {} })).toBe(true);
+    expect(getPluginConfig({}).decision).toEqual(defaults);
     expect(
-      getPluginConfig({ pluginConfig: { decisionGate: {} } }).decisionGate,
+      getPluginConfig({ pluginConfig: { decision: {} } }).decision,
     ).toEqual(defaults);
     for (const [key, value] of Object.entries(defaults)) {
-      expect(configSchema.properties.decisionGate.properties[key].default).toBe(
+      expect(configSchema.properties.decision.properties[key].default).toBe(
         value,
       );
-      expect(uiHints[`decisionGate.${key}`]?.label).toBeTypeOf("string");
+      expect(uiHints[`decision.${key}`]?.label).toBeTypeOf("string");
     }
+  });
+
+  it("rejects the former decisionGate key without a runtime alias", () => {
+    const pluginConfig = { decisionGate: { enabled: true } };
+    expect(validator.check(pluginConfig)).toBe(false);
+    expect(validator.check({ ...pluginConfig, decision: {} })).toBe(false);
+    expect(uiHints).not.toHaveProperty("decisionGate");
+    expect(getPluginConfig({ pluginConfig }).decision).toEqual(defaults);
   });
 
   it.each([
@@ -132,11 +140,11 @@ describe("decisionGate configuration", () => {
       minChars: 15,
       contextTurns: 5,
     },
-  ])("accepts valid settings %j", (decisionGate) => {
-    expect(validator.check({ decisionGate })).toBe(true);
-    expect(
-      getPluginConfig({ pluginConfig: { decisionGate } }).decisionGate,
-    ).toEqual(decisionGate);
+  ])("accepts valid settings %j", (decision) => {
+    expect(validator.check({ decision })).toBe(true);
+    expect(getPluginConfig({ pluginConfig: { decision } }).decision).toEqual(
+      decision,
+    );
   });
 
   it.each([
@@ -161,18 +169,18 @@ describe("decisionGate configuration", () => {
   ])(
     "rejects %s=%s at the manifest and defaults invalid runtime values",
     (key, value) => {
-      const pluginConfig = { decisionGate: { [key]: value } };
+      const pluginConfig = { decision: { [key]: value } };
       expect(validator.check(pluginConfig)).toBe(false);
-      expect(getPluginConfig({ pluginConfig }).decisionGate).toEqual(defaults);
+      expect(getPluginConfig({ pluginConfig }).decision).toEqual(defaults);
     },
   );
 
   it.each([null, false, 1, "enabled", []])(
     "rejects non-object gate config %j",
-    (decisionGate) => {
-      const pluginConfig = { decisionGate };
+    (decision) => {
+      const pluginConfig = { decision };
       expect(validator.check(pluginConfig)).toBe(false);
-      expect(getPluginConfig({ pluginConfig }).decisionGate).toEqual(defaults);
+      expect(getPluginConfig({ pluginConfig }).decision).toEqual(defaults);
     },
   );
 });
