@@ -11,9 +11,14 @@ import { HindsightClient } from "@vectorize-io/hindsight-client";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type {
+  DecisionOutcome,
+  DecisionRuntimeV1,
+} from "openclaw/plugin-sdk/decisions";
 import plugin from "./index.js";
 import type {
   OpenClawPluginApi,
+  PluginConfig,
   PluginHookAgentContext,
   PluginHookHandler,
   OpenClawPluginService,
@@ -49,6 +54,18 @@ const memory = {
     },
   ],
 };
+
+function decisionAnswer(answer: unknown): DecisionOutcome {
+  return {
+    status: "ok",
+    result: { model: "fixture", answers: { needs_memory_recall: answer } },
+    provenance: {
+      providerId: "fixture",
+      rubricVersion: "1",
+      runtimeGeneration: "fixture",
+    },
+  } as DecisionOutcome;
+}
 
 describe("automatic recall service lifecycle", () => {
   let service: OpenClawPluginService;
@@ -134,6 +151,374 @@ describe("automatic recall service lifecycle", () => {
       memory as never,
     );
   }
+
+  async function configureDecisionGate(
+    decisionGate: PluginConfig["decisionGate"],
+    evaluate?: DecisionRuntimeV1["evaluate"],
+    hookTimeoutMs?: number,
+  ) {
+    await service.stop();
+    api = {
+      ...api,
+      config:
+        hookTimeoutMs === undefined
+          ? {}
+          : {
+              plugins: {
+                entries: {
+                  "hindsight-memory": {
+                    hooks: { timeouts: { before_prompt_build: hookTimeoutMs } },
+                  },
+                },
+              },
+            },
+      pluginConfig: { ...api.pluginConfig, decisionGate },
+      runtime: evaluate ? { decisions: { evaluate } } : undefined,
+    } as OpenClawPluginApi;
+    plugin.register!(api);
+    await service.start();
+    return vi
+      .spyOn(HindsightClient.prototype, "recall")
+      .mockResolvedValue(memory as never);
+  }
+
+  function runDecisionTurn(
+    text: string,
+    messages: unknown[] = [],
+    context: Partial<PluginHookAgentContext> = {},
+  ) {
+    return hooks.get("before_prompt_build")!(
+      { ...event, currentUserMessage: text, messages },
+      { ...ctx, runId: `test-run-${text.length}`, ...context },
+    );
+  }
+
+  it.each([undefined, { enabled: false }])(
+    "uses the legacy length threshold with gate %j",
+    async (gate) => {
+      const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>();
+      const recall = await configureDecisionGate(gate, evaluate);
+      expect(await runDecisionTurn("abcd")).toBeUndefined();
+      expect(await runDecisionTurn("abcde")).toBeDefined();
+      expect(recall).toHaveBeenCalledTimes(1);
+      expect(evaluate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("skips empty, short, metadata-only and operational requests before Decision", async () => {
+    const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>();
+    const recall = await configureDecisionGate({ enabled: true }, evaluate);
+    for (const input of [
+      "",
+      "  嗯  ",
+      "Conversation info (untrusted metadata):",
+      "[Subagent Context] Internal status",
+    ]) {
+      expect(
+        await runDecisionTurn(input, [
+          { role: "user", content: "Earlier question" },
+        ]),
+      ).toBeUndefined();
+    }
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(recall).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("allows a short request at the threshold and reuses the run's recall result", async () => {
+    const evaluate = vi
+      .fn<DecisionRuntimeV1["evaluate"]>()
+      .mockResolvedValue(
+        decisionAnswer({ type: "boolean", probabilityTrue: 0.7 }),
+      );
+    const recall = await configureDecisionGate(
+      { enabled: true, threshold: 0.7 },
+      evaluate,
+    );
+    const first = await runDecisionTurn("京都");
+    expect(first?.prependContext).toContain("A fixture observation");
+    expect(await runDecisionTurn("京都")).toEqual(first);
+    expect(recall).toHaveBeenCalledTimes(1);
+    expect(evaluate).toHaveBeenCalledExactlyOnceWith(
+      {
+        state: { latestUserMessage: "京都" },
+        questions: {
+          needs_memory_recall: {
+            type: "boolean",
+            instructions:
+              "Should the assistant search long-term memory before answering the latest user message?",
+            criteria: {
+              true: "The message references or depends on past conversations, user-specific facts, personal preferences, people, routines, private setup/hosts/accounts, or prior decisions and ongoing projects.",
+              false:
+                "Pure casual chitchat, greetings, acknowledgements, emotional small talk, or generic self-contained tasks that do not need user-specific history or private facts.",
+            },
+          },
+        },
+      },
+      expect.objectContaining({
+        agentId: "main",
+        purpose: "hindsight.auto_recall_gate",
+        rubricVersion: "1",
+        timeoutMs: 1500,
+        signal: expect.any(AbortSignal),
+      }),
+    );
+    expect(emit.mock.calls.map(([event]) => event.data.state)).toEqual([
+      "started",
+      "completed",
+    ]);
+  });
+
+  it.each([1, 0])(
+    "handles a concurrent decision with probability %s after the same run cached recall",
+    async (probabilityTrue) => {
+      const secondDecision = deferred<DecisionOutcome>();
+      const evaluate = vi
+        .fn<DecisionRuntimeV1["evaluate"]>()
+        .mockResolvedValueOnce(
+          decisionAnswer({ type: "boolean", probabilityTrue: 1 }),
+        )
+        .mockReturnValueOnce(secondDecision.promise);
+      const recall = await configureDecisionGate({ enabled: true }, evaluate);
+      const first = runDecisionTurn("京都");
+      const second = runDecisionTurn("京都");
+      const injection = await first;
+      secondDecision.resolve(
+        decisionAnswer({ type: "boolean", probabilityTrue }),
+      );
+      expect(await second).toEqual(probabilityTrue ? injection : undefined);
+      expect(recall).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("skips long chitchat below the threshold without recall events", async () => {
+    const evaluate = vi
+      .fn<DecisionRuntimeV1["evaluate"]>()
+      .mockResolvedValue(
+        decisionAnswer({ type: "boolean", probabilityTrue: 0.49 }),
+      );
+    const recall = await configureDecisionGate({ enabled: true }, evaluate);
+    expect(await runDecisionTurn("Good morning! How are you?")).toBeUndefined();
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(recall).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("sends only bounded, sanitized user and assistant context in chronological order", async () => {
+    const evaluate = vi
+      .fn<DecisionRuntimeV1["evaluate"]>()
+      .mockResolvedValue(
+        decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
+      );
+    await configureDecisionGate({ enabled: true, contextTurns: 2 }, evaluate);
+    await runDecisionTurn("還有呢", [
+      { role: "user", content: "Too old" },
+      {
+        role: "user",
+        content:
+          "<hindsight_memory_plugin>Injected memory</hindsight_memory_plugin>Previous question",
+      },
+      {
+        role: "assistant",
+        content: [
+          { type: "thinking", text: "Hidden reasoning" },
+          { type: "text", text: "x".repeat(900) },
+        ],
+      },
+      { role: "user", content: "[Inter-session message] Internal request" },
+      { role: "assistant", content: "Internal reply" },
+      { role: "user", content: "還有呢" },
+      { role: "system", content: "Hidden instructions" },
+    ]);
+    expect(evaluate.mock.calls[0]?.[0].state).toEqual({
+      latestUserMessage: "還有呢",
+      recentTurns: [
+        { role: "user", text: "Previous question" },
+        { role: "assistant", text: "x".repeat(500) },
+      ],
+    });
+  });
+
+  it("omits recent turns when contextTurns is zero", async () => {
+    const evaluate = vi
+      .fn<DecisionRuntimeV1["evaluate"]>()
+      .mockResolvedValue(
+        decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
+      );
+    await configureDecisionGate({ enabled: true, contextTurns: 0 }, evaluate);
+    await runDecisionTurn("京都", [
+      { role: "user", content: "Earlier question" },
+    ]);
+    expect(evaluate.mock.calls[0]?.[0].state).toEqual({
+      latestUserMessage: "京都",
+    });
+  });
+
+  it.each([
+    ["runtime missing", undefined],
+    [
+      "unavailable",
+      () =>
+        Promise.resolve({
+          status: "unavailable",
+          reason: "not-configured",
+        } as const),
+    ],
+    ["throws", () => Promise.reject(new Error("Provider failed"))],
+    [
+      "times out",
+      () =>
+        Promise.reject(new DOMException("Provider deadline", "TimeoutError")),
+    ],
+    ["missing answer", () => Promise.resolve(decisionAnswer(undefined))],
+    [
+      "wrong answer type",
+      () => Promise.resolve(decisionAnswer({ type: "score", score: 0 })),
+    ],
+    [
+      "non-numeric probability",
+      () =>
+        Promise.resolve(
+          decisionAnswer({ type: "boolean", probabilityTrue: "0.9" }),
+        ),
+    ],
+    [
+      "out-of-range probability",
+      () =>
+        Promise.resolve(
+          decisionAnswer({ type: "boolean", probabilityTrue: 1.1 }),
+        ),
+    ],
+    [
+      "NaN probability",
+      () =>
+        Promise.resolve(
+          decisionAnswer({ type: "boolean", probabilityTrue: NaN }),
+        ),
+    ],
+  ] as const)(
+    "falls back to minTriggerChars when Decision %s",
+    async (_reason, evaluate) => {
+      const recall = await configureDecisionGate({ enabled: true }, evaluate);
+      expect(await runDecisionTurn("京都")).toBeUndefined();
+      expect(emit).not.toHaveBeenCalled();
+      expect(await runDecisionTurn("What did we decide?")).toBeDefined();
+      expect(recall).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("falls back at its own timeout and aborts a provider that never settles", async () => {
+    const evaluate = vi
+      .fn<DecisionRuntimeV1["evaluate"]>()
+      .mockImplementation(() => new Promise<never>(() => {}));
+    const recall = await configureDecisionGate(
+      { enabled: true, timeoutMs: 100 },
+      evaluate,
+    );
+    vi.useFakeTimers();
+    try {
+      for (const [text, allowed] of [
+        ["京都", false],
+        ["What did we decide?", true],
+      ] as const) {
+        const pending = runDecisionTurn(text);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(Boolean(await pending)).toBe(allowed);
+        expect(evaluate.mock.lastCall?.[1].signal.reason).toMatchObject({
+          name: "TimeoutError",
+        });
+      }
+      expect(recall).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("propagates service cancellation to Decision without falling back to recall", async () => {
+    const evaluate = vi
+      .fn<DecisionRuntimeV1["evaluate"]>()
+      .mockImplementation(() => new Promise<never>(() => {}));
+    const recall = await configureDecisionGate({ enabled: true }, evaluate);
+    const pending = runDecisionTurn("What did we decide?");
+    const signal = evaluate.mock.calls[0]?.[1].signal;
+    expect(signal?.aborted).toBe(false);
+    await service.stop();
+    expect(await pending).toBeUndefined();
+    expect(signal?.aborted).toBe(true);
+    expect(recall).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("treats an AbortError from the runtime as cancellation", async () => {
+    const evaluate = vi
+      .fn<DecisionRuntimeV1["evaluate"]>()
+      .mockRejectedValue(
+        new DOMException("Invocation cancelled", "AbortError"),
+      );
+    const recall = await configureDecisionGate({ enabled: true }, evaluate);
+    expect(await runDecisionTurn("What did we decide?")).toBeUndefined();
+    expect(recall).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
+  });
+
+  it("caps the Decision deadline at the remaining hook budget and skips recall when it expires", async () => {
+    const evaluate = vi
+      .fn<DecisionRuntimeV1["evaluate"]>()
+      .mockImplementation(() => new Promise<never>(() => {}));
+    const recall = await configureDecisionGate(
+      { enabled: true },
+      evaluate,
+      550,
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const clock = vi
+      .spyOn(performance, "now")
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(200);
+    try {
+      const pending = runDecisionTurn("What did we decide?");
+      expect(evaluate.mock.lastCall?.[1].timeoutMs).toBe(350);
+      clock.mockReturnValue(550);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(await pending).toBeUndefined();
+      expect(evaluate.mock.lastCall?.[1].signal.aborted).toBe(true);
+      expect(recall).not.toHaveBeenCalled();
+      expect(emit).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["hook", "audience"])(
+    "skips recall when the %s loses authority during Decision",
+    async (authority) => {
+      const decision = deferred<DecisionOutcome>();
+      const evaluate = vi
+        .fn<DecisionRuntimeV1["evaluate"]>()
+        .mockReturnValue(decision.promise);
+      const recall = await configureDecisionGate({ enabled: true }, evaluate);
+      let active = true;
+      const assertCurrent = () => {
+        if (!active) throw new Error("Authority expired");
+      };
+      const pending = runDecisionTurn(
+        "What did we decide?",
+        [],
+        authority === "hook"
+          ? { hookInvocation: { assertActive: assertCurrent } }
+          : { assertMemoryAudienceCurrent: assertCurrent },
+      );
+      active = false;
+      expect(() => evaluate.mock.lastCall?.[1].assertCurrent?.()).toThrow(
+        "Authority expired",
+      );
+      decision.resolve({ status: "unavailable", reason: "disabled" });
+      expect(await pending).toBeUndefined();
+      expect(recall).not.toHaveBeenCalled();
+      expect(emit).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps raw recall by default, without running a summary stage", async () => {
     vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(

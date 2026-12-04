@@ -210,6 +210,7 @@ Optional settings in `~/.openclaw/openclaw.json` under `plugins.entries.hindsigh
 | `recallTopK`               | —                              | Max number of memories to inject per turn. Applied after API response as a hard cap.                                                                                                                                                                                                                             |
 | `recallContextTurns`       | `1`                            | Number of user turns to include when composing recall query context. `1` keeps latest-message-only behavior.                                                                                                                                                                                                     |
 | `minTriggerChars`          | `5`                            | Minimum cleaned current query length for automatic recall, before conversation context is added. Positive integer, counted in JavaScript UTF-16 code units (most Chinese characters count as one). Set to `1` to allow single-character requests; empty and operational inputs remain excluded.                  |
+| `decisionGate`             | —                              | Optional [Decision gate](#gate-automatic-recall-with-a-decision-model) for automatic recall.                                                                                                                                                                                                                     |
 | `recallMaxQueryChars`      | `800`                          | Maximum character length for the composed recall query before calling recall.                                                                                                                                                                                                                                    |
 | `recallPromptPreamble`     | built-in string                | Optional introduction for raw memories and summaries. A successful summary also includes the citation lookup hint.                                                                                                                                                                                               |
 | `recallInjectionPosition`  | `"user"`                       | Where to inject recalled memories: `user` places them before the user message and preserves the system prompt cache; `prepend` and `append` place them at the start or end of the system prompt.                                                                                                                 |
@@ -269,6 +270,43 @@ When `dynamicBankId` is enabled (default), OpenClaw derives a separate Hindsight
 ```
 
 Unset options are not sent — existing behaviour is unchanged when you only configure missions (as before). Each bank is configured at most once per gateway process.
+
+### Gate automatic recall with a Decision model
+
+Set `decisionGate.enabled` in the Hindsight plugin's `config` to let OpenClaw's
+Decision model judge whether the current request needs long-term memory. OpenClaw
+selects the owning agent's effective `decisionModel`. For example, with the
+TypeSafe provider configured, you can use this configuration fragment.
+
+```json
+{
+  "agents": { "defaults": { "decisionModel": "typesafe/jev-latest" } },
+  "plugins": {
+    "entries": {
+      "hindsight-memory": { "config": { "decisionGate": { "enabled": true } } }
+    }
+  }
+}
+```
+
+| Setting                     | Default | Behavior                                                                                                                                    |
+| --------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `decisionGate.enabled`      | `false` | Use Decision to gate eligible automatic recall. With the gate disabled, `minTriggerChars` alone sets the minimum length.                    |
+| `decisionGate.threshold`    | `0.5`   | Recall when the Boolean `probabilityTrue` is at least this value. Accepts a finite number from `0` to `1`.                                  |
+| `decisionGate.timeoutMs`    | `1500`  | Decision budget in milliseconds, capped by the remaining prompt hook budget. Accepts an integer from `100` to `30000`.                      |
+| `decisionGate.minChars`     | `2`     | Skip shorter cleaned requests before calling Decision, even when prior context is present. Accepts a positive integer in UTF-16 code units. |
+| `decisionGate.contextTurns` | `2`     | Include up to this many preceding user or assistant messages. Accepts an integer from `0` to `5`. Set `0` to send only the current request. |
+
+The selected provider receives the sanitized current request (up to 4,000 UTF-16
+code units) and the selected recent messages (up to 500 code units each). The gate
+filters internal and operational turns, tool blocks, and injected memory context.
+`recallContextTurns` separately controls the query sent to Hindsight after the gate
+allows recall.
+
+A short follow-up such as `京都` can pass the gate. A low probability skips recall
+without emitting recall progress events. If Decision is unavailable, times out,
+fails, or returns an invalid answer, automatic recall falls back to
+`minTriggerChars` while the prompt hook and its audience are still current.
 
 ### Summarize automatic recall
 

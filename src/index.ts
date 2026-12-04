@@ -1,4 +1,5 @@
 import type {
+  DecisionGateConfig,
   InputProvenance,
   MemoryAudience,
   OpenClawPluginApi,
@@ -29,6 +30,13 @@ import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 import { RetainQueue } from "./retain-queue.js";
 import { compileSessionPatterns } from "./session-patterns.js";
 import { normalizeMemoryScope, shouldSkipSession } from "./session-scope.js";
+import {
+  DECISION_CONTEXT_MAX_CHARS,
+  evaluateRecallDecision,
+  resolveDecisionGate,
+  waitForAbortableWork,
+  type DecisionContextTurn,
+} from "./recall-decision-gate.js";
 import {
   definePluginEntry,
   type AnyAgentTool,
@@ -2759,6 +2767,37 @@ export function filterInternalAndOperationalTurns<T extends OpenClawMessage>(
   return hasGenuineUser ? keptMessages : [];
 }
 
+function collectDecisionContext(
+  messages: OpenClawMessage[],
+  latestUserMessage: string,
+  limit: number,
+): DecisionContextTurn[] {
+  const recent: DecisionContextTurn[] = [];
+  let isLastText = true;
+  for (
+    let index = messages.length - 1;
+    index >= 0 && recent.length < limit;
+    index--
+  ) {
+    const message = messages[index];
+    const role = message?.role;
+    if (role !== "user" && role !== "assistant") continue;
+    if (isInternalOrOperationalTurnMessage(message)) continue;
+    const text = extractRecallQuery(
+      extractMessageText(message.content),
+      undefined,
+      1,
+    );
+    if (!text) continue;
+    // Some hosts include the current request as the last text message.
+    if (!(isLastText && role === "user" && text === latestUserMessage)) {
+      recent.push({ role, text: text.slice(0, DECISION_CONTEXT_MAX_CHARS) });
+    }
+    isLastText = false;
+  }
+  return recent.reverse();
+}
+
 function setCappedMapValue<K, V>(map: Map<K, V>, key: K, value: V): void {
   // FIFO cap, not LRU: updating an existing key keeps its original insertion order.
   map.set(key, value);
@@ -3092,25 +3131,6 @@ function formatOccurredWindow(
   if (start) return ` [occurred from: ${start}]`;
   if (end) return ` [occurred until: ${end}]`;
   return "";
-}
-
-// Some provider adapters take time to unwind after abort. Release the hook
-// immediately while the provider observes the same signal.
-async function waitForRecallSummary<T>(
-  work: Promise<T>,
-  signal: AbortSignal,
-): Promise<T> {
-  let onAbort: () => void;
-  const cancelled = new Promise<never>((_, reject) => {
-    onAbort = () => reject(signal.reason);
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([work, cancelled]);
-  } finally {
-    signal.removeEventListener("abort", onAbort!);
-  }
 }
 
 export function formatMemories(results: MemoryResult[]): string {
@@ -3556,7 +3576,10 @@ export function normalizeRetainTags(value: unknown): string[] {
 
 export function getPluginConfig(
   api: Pick<OpenClawPluginApi, "pluginConfig">,
-): PluginConfig {
+): PluginConfig & {
+  minTriggerChars: number;
+  decisionGate: Required<DecisionGateConfig>;
+} {
   const config = (api.pluginConfig ?? {}) as PluginConfig;
 
   const removedSetting = [
@@ -3704,6 +3727,7 @@ export function getPluginConfig(
       config.minTriggerChars >= 1
         ? config.minTriggerChars
         : 5,
+    decisionGate: resolveDecisionGate(config.decisionGate),
     recallMaxQueryChars:
       typeof config.recallMaxQueryChars === "number" &&
       config.recallMaxQueryChars >= 1
@@ -4115,6 +4139,15 @@ function registerPlugin(api: OpenClawPluginApi) {
     // The SDK supplies prepared messages and the current request separately.
     api.on("before_prompt_build", async (event, ctx) => {
       const hookStarted = performance.now();
+      const remainingHookBudgetMs = () => {
+        const settings =
+          api.config.plugins?.entries?.["hindsight-memory"]?.hooks;
+        const timeout =
+          settings?.timeouts?.before_prompt_build ??
+          settings?.timeoutMs ??
+          15_000;
+        return Math.floor(timeout - (performance.now() - hookStarted));
+      };
       const recallGeneration = serviceGeneration;
       const recallController =
         serviceAbortController ??
@@ -4200,10 +4233,13 @@ function registerPlugin(api: OpenClawPluginApi) {
         // reconstruct it from history or runtime context in the prepared prompt.
         const currentRequest = event.currentUserMessage;
         if (currentRequest !== undefined && !currentRequest.trim()) return;
+        const decisionGate = pluginConfig.decisionGate;
         const extracted = extractRecallQuery(
           currentRequest,
           currentRequest === undefined ? event.prompt : undefined,
-          pluginConfig.minTriggerChars,
+          decisionGate.enabled
+            ? decisionGate.minChars
+            : pluginConfig.minTriggerChars,
         );
         if (!extracted) {
           debug(
@@ -4239,6 +4275,66 @@ function registerPlugin(api: OpenClawPluginApi) {
           );
           return cachedRunResult ?? undefined;
         }
+        let conversation: OpenClawMessage[] | undefined;
+        if (decisionGate.enabled) {
+          const decisions = api.runtime?.decisions;
+          const agentId = resolvedCtxForRecall?.agentId;
+          let probability: number | undefined;
+          if (typeof decisions?.evaluate === "function" && agentId) {
+            if (decisionGate.contextTurns > 0) {
+              conversation = filterInternalAndOperationalTurns(
+                event.messages as OpenClawMessage[],
+              );
+            }
+            const recentTurns = conversation
+              ? collectDecisionContext(
+                  conversation,
+                  extracted,
+                  decisionGate.contextTurns,
+                )
+              : [];
+            const remainingMs = remainingHookBudgetMs();
+            if (remainingMs <= 0) return;
+            const decisionStarted = Date.now();
+            try {
+              assertCurrent();
+              probability = await evaluateRecallDecision(
+                decisions,
+                extracted,
+                recentTurns,
+                {
+                  agentId,
+                  timeoutMs: Math.min(decisionGate.timeoutMs, remainingMs),
+                  signal: recallController.signal,
+                  assertCurrent,
+                },
+              );
+              assertCurrent();
+            } catch {
+              return; // The service, hook invocation, or audience was cancelled.
+            }
+            if (remainingHookBudgetMs() <= 0) return;
+            if (
+              probability !== undefined &&
+              probability < decisionGate.threshold
+            ) {
+              debug(
+                `[Hindsight] Decision gate skipped recall (probability=${probability}, durationMs=${Date.now() - decisionStarted})`,
+              );
+              return;
+            }
+          }
+          if (
+            probability === undefined &&
+            extracted.length < pluginConfig.minTriggerChars
+          ) {
+            return;
+          }
+          // Another hook invocation for this run may have finished during Decision.
+          if (runRecallCacheKey && recallResultByRunId.has(runRecallCacheKey)) {
+            return recallResultByRunId.get(runRecallCacheKey) ?? undefined;
+          }
+        }
         debug(
           `[Hindsight] extractRecallQuery result length: ${extracted.length}`,
         );
@@ -4257,9 +4353,10 @@ function registerPlugin(api: OpenClawPluginApi) {
         const recallRoles = pluginConfig.recallRoles ?? ["user", "assistant"];
         const composedPrompt = composeRecallQuery(
           extracted,
-          filterInternalAndOperationalTurns(
-            sessionMessages as OpenClawMessage[],
-          ),
+          conversation ??
+            filterInternalAndOperationalTurns(
+              sessionMessages as OpenClawMessage[],
+            ),
           recallContextTurns,
           recallRoles,
         );
@@ -4361,9 +4458,11 @@ function registerPlugin(api: OpenClawPluginApi) {
           return;
         }
 
-        debug(
-          `[Hindsight] Auto-recall for bank ${bankId}, full query:\n---\n${prompt}\n---`,
-        );
+        if (!decisionGate.enabled) {
+          debug(
+            `[Hindsight] Auto-recall for bank ${bankId}, full query:\n---\n${prompt}\n---`,
+          );
+        }
 
         // Recall with deduplication: reuse in-flight request for same bank
         const normalizedPrompt = prompt
@@ -4457,17 +4556,9 @@ function registerPlugin(api: OpenClawPluginApi) {
           stageStarted = Date.now();
           stageFinished = false;
           emitHindsightMemoryProgress({ state: "started" });
-          const hookSettings =
-            api.config.plugins?.entries?.["hindsight-memory"]?.hooks;
-          const hookTimeoutMs =
-            hookSettings?.timeouts?.before_prompt_build ??
-            hookSettings?.timeoutMs ??
-            15_000;
           // The host expires the whole hook, including client setup and recall.
           // Reserve time to return raw evidence if the summary is late.
-          const remainingMs = Math.floor(
-            hookTimeoutMs - (performance.now() - hookStarted) - 250,
-          );
+          const remainingMs = remainingHookBudgetMs() - 250;
           const deadline = AbortSignal.timeout(Math.max(0, remainingMs));
           const signal = AbortSignal.any([recallController.signal, deadline]);
           try {
@@ -4475,7 +4566,7 @@ function registerPlugin(api: OpenClawPluginApi) {
               throw new DOMException("Hook budget exhausted", "TimeoutError");
             const agentId = resolvedCtxForRecall?.agentId;
             if (!agentId) throw new Error("Missing summary agent identity");
-            memoriesFormatted = await waitForRecallSummary(
+            memoriesFormatted = await waitForAbortableWork(
               import("./recall-summary.js").then(({ summarizeRecall }) => {
                 assertCurrent();
                 signal.throwIfAborted();
