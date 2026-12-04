@@ -155,8 +155,11 @@ describe("automatic recall service lifecycle", () => {
   async function configureDecision(
     decision: PluginConfig["decision"],
     evaluate?: DecisionRuntimeV1["evaluate"],
-    hookTimeoutMs?: number,
+    options: Pick<PluginConfig, "recallContextTurns" | "recallRoles"> & {
+      hookTimeoutMs?: number;
+    } = {},
   ) {
+    const { hookTimeoutMs, ...recallContext } = options;
     await service.stop();
     api = {
       ...api,
@@ -172,7 +175,7 @@ describe("automatic recall service lifecycle", () => {
                 },
               },
             },
-      pluginConfig: { ...api.pluginConfig, decision },
+      pluginConfig: { ...api.pluginConfig, ...recallContext, decision },
       runtime: evaluate ? { decisions: { evaluate } } : undefined,
     } as OpenClawPluginApi;
     plugin.register!(api);
@@ -394,15 +397,21 @@ describe("automatic recall service lifecycle", () => {
     });
   });
 
-  it("sends only bounded, sanitized user and assistant context in chronological order", async () => {
+  it("sends three preceding user turns with sanitized evidence in chronological order", async () => {
     const evaluate = vi
       .fn<DecisionRuntimeV1["evaluate"]>()
       .mockResolvedValue(
         decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
       );
-    await configureDecision({ enabled: true, contextTurns: 2 }, evaluate);
+    await configureDecision({ enabled: true }, evaluate, {
+      recallContextTurns: 3,
+      recallRoles: ["user", "assistant", "system", "tool"],
+    });
     await runDecisionTurn("還有呢", [
       { role: "user", content: "Too old" },
+      { role: "assistant", content: "Too old reply" },
+      { role: "user", content: "還有呢" },
+      { role: "assistant", content: "Earlier reply to the same question" },
       {
         role: "user",
         content:
@@ -412,35 +421,118 @@ describe("automatic recall service lifecycle", () => {
         role: "assistant",
         content: [
           { type: "thinking", text: "Hidden reasoning" },
-          { type: "text", text: "x".repeat(900) },
+          { type: "text", text: "界".repeat(1001) },
         ],
       },
       { role: "user", content: "[Inter-session message] Internal request" },
       { role: "assistant", content: "Internal reply" },
-      { role: "user", content: "還有呢" },
+      { role: "user", content: "A new session was started via /new." },
+      { role: "assistant", content: "Operational reply" },
+      { role: "user", content: "Most recent prior question" },
+      { role: "assistant", content: "Most recent prior reply" },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "<hindsight_memory_plugin>Old memory</hindsight_memory_plugin>還有呢",
+          },
+        ],
+      },
       { role: "system", content: "Hidden instructions" },
+      { role: "tool", content: "Hidden tool output" },
     ]);
     expect(evaluate.mock.calls[0]?.[0].state).toEqual({
       latestUserMessage: "還有呢",
       recentTurns: [
+        { role: "user", text: "還有呢" },
+        { role: "assistant", text: "Earlier reply to the same question" },
         { role: "user", text: "Previous question" },
-        { role: "assistant", text: "x".repeat(500) },
+        { role: "assistant", text: "界".repeat(1000) },
+        { role: "user", text: "Most recent prior question" },
+        { role: "assistant", text: "Most recent prior reply" },
       ],
     });
   });
 
-  it("omits recent turns when contextTurns is zero", async () => {
+  it.each([undefined, 1])(
+    "omits recent turns with recallContextTurns=%s",
+    async (recallContextTurns) => {
+      const evaluate = vi
+        .fn<DecisionRuntimeV1["evaluate"]>()
+        .mockResolvedValue(
+          decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
+        );
+      await configureDecision({ enabled: true }, evaluate, {
+        recallContextTurns,
+      });
+      await runDecisionTurn("京都", [
+        { role: "user", content: "Earlier question" },
+      ]);
+      expect(evaluate.mock.calls[0]?.[0].state).toEqual({
+        latestUserMessage: "京都",
+      });
+    },
+  );
+
+  it.each([
+    {
+      recallRoles: ["user"] as const,
+      expected: [{ role: "user", text: "Earlier question" }],
+    },
+    { recallRoles: ["system", "tool"] as const, expected: undefined },
+    { recallRoles: [] as const, expected: undefined },
+  ])(
+    "limits Decision evidence to eligible recallRoles $recallRoles",
+    async ({ recallRoles, expected }) => {
+      const evaluate = vi
+        .fn<DecisionRuntimeV1["evaluate"]>()
+        .mockResolvedValue(
+          decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
+        );
+      await configureDecision({ enabled: true }, evaluate, {
+        recallContextTurns: 3,
+        recallRoles: [...recallRoles],
+      });
+      await runDecisionTurn("京都", [
+        { role: "user", content: "Earlier question" },
+        { role: "assistant", content: "Earlier reply" },
+        { role: "tool", content: "Tool output" },
+      ]);
+      expect(evaluate.mock.lastCall?.[0].state).toEqual({
+        latestUserMessage: "京都",
+        ...(expected && { recentTurns: expected }),
+      });
+    },
+  );
+
+  it("keeps the newest evidence within a 6000-code-unit budget", async () => {
     const evaluate = vi
       .fn<DecisionRuntimeV1["evaluate"]>()
       .mockResolvedValue(
         decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
       );
-    await configureDecision({ enabled: true, contextTurns: 0 }, evaluate);
-    await runDecisionTurn("京都", [
-      { role: "user", content: "Earlier question" },
+    await configureDecision({ enabled: true }, evaluate, {
+      recallContextTurns: 100,
+    });
+    const priorQuestions = ["a", "b", "c", "d", "e", "f", "g"];
+    await runDecisionTurn("🧠".repeat(2001), [
+      ...priorQuestions.map((letter) => ({
+        role: "user",
+        content: letter.repeat(1100),
+      })),
+      { role: "assistant", content: "🌸".repeat(251) },
     ]);
-    expect(evaluate.mock.calls[0]?.[0].state).toEqual({
-      latestUserMessage: "京都",
+    expect(evaluate.mock.lastCall?.[0].state).toEqual({
+      latestUserMessage: "🧠".repeat(2000),
+      recentTurns: [
+        { role: "user", text: "b".repeat(498) },
+        ...["c", "d", "e", "f", "g"].map((letter) => ({
+          role: "user",
+          text: letter.repeat(1000),
+        })),
+        { role: "assistant", text: "🌸".repeat(251) },
+      ],
     });
   });
 
@@ -679,7 +771,9 @@ describe("automatic recall service lifecycle", () => {
 
   it("does not start Decision when the hook budget is already exhausted", async () => {
     const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>();
-    const recall = await configureDecision({ enabled: true }, evaluate, 550);
+    const recall = await configureDecision({ enabled: true }, evaluate, {
+      hookTimeoutMs: 550,
+    });
     vi.spyOn(performance, "now").mockReturnValue(550).mockReturnValueOnce(0);
     expect(await runDecisionTurn("What did we decide?")).toBeUndefined();
     expect(evaluate).not.toHaveBeenCalled();
@@ -691,7 +785,9 @@ describe("automatic recall service lifecycle", () => {
     const evaluate = vi
       .fn<DecisionRuntimeV1["evaluate"]>()
       .mockImplementation(() => new Promise<never>(() => {}));
-    const recall = await configureDecision({ enabled: true }, evaluate, 550);
+    const recall = await configureDecision({ enabled: true }, evaluate, {
+      hookTimeoutMs: 550,
+    });
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     const clock = vi
       .spyOn(performance, "now")

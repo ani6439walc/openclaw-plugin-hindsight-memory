@@ -99,7 +99,6 @@ describe("decision configuration", () => {
     threshold: 0.5,
     timeoutMs: 1500,
     minChars: 2,
-    contextTurns: 2,
   };
 
   it("uses the same defaults in the SDK manifest and runtime", () => {
@@ -109,6 +108,9 @@ describe("decision configuration", () => {
     expect(
       getPluginConfig({ pluginConfig: { decision: {} } }).decision,
     ).toEqual(defaults);
+    expect(Object.keys(configSchema.properties.decision.properties)).toEqual(
+      Object.keys(defaults),
+    );
     for (const [key, value] of Object.entries(defaults)) {
       expect(configSchema.properties.decision.properties[key].default).toBe(
         value,
@@ -125,20 +127,25 @@ describe("decision configuration", () => {
     expect(getPluginConfig({ pluginConfig }).decision).toEqual(defaults);
   });
 
+  it("rejects the removed decision.contextTurns setting", () => {
+    const pluginConfig = { decision: { contextTurns: 2 } };
+    expect(validator.check(pluginConfig)).toBe(false);
+    expect(uiHints).not.toHaveProperty(["decision.contextTurns"]);
+    expect(getPluginConfig({ pluginConfig }).decision).toEqual(defaults);
+  });
+
   it.each([
     {
       enabled: false,
       threshold: 0,
       timeoutMs: 100,
       minChars: 1,
-      contextTurns: 0,
     },
     {
       enabled: true,
       threshold: 1,
       timeoutMs: 30_000,
       minChars: 15,
-      contextTurns: 5,
     },
   ])("accepts valid settings %j", (decision) => {
     expect(validator.check({ decision })).toBe(true);
@@ -161,10 +168,6 @@ describe("decision configuration", () => {
     ["minChars", 0],
     ["minChars", 2.5],
     ["minChars", "2"],
-    ["contextTurns", -1],
-    ["contextTurns", 6],
-    ["contextTurns", 1.5],
-    ["contextTurns", "2"],
     ["unsupported", true],
   ])(
     "rejects %s=%s at the manifest and defaults invalid runtime values",

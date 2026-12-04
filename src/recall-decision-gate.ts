@@ -4,7 +4,8 @@ import type {
 } from "openclaw/plugin-sdk/decisions";
 import type { DecisionConfig } from "./types.js";
 
-export const DECISION_CONTEXT_MAX_CHARS = 500;
+export const DECISION_CONTEXT_MAX_CHARS = 1000;
+export const DECISION_CONTEXT_MAX_TOTAL_CHARS = 6000;
 const LATEST_MESSAGE_MAX_CHARS = 4000;
 const QUESTION_KEY = "needs_memory_recall";
 const QUESTIONS = {
@@ -55,7 +56,6 @@ export function resolveDecisionConfig(
     threshold: inRange(config?.threshold, 0, 1) ? config.threshold : 0.5,
     timeoutMs: integerOrDefault(config?.timeoutMs, 100, 30_000, 1500),
     minChars: integerOrDefault(config?.minChars, 1, Infinity, 2),
-    contextTurns: integerOrDefault(config?.contextTurns, 0, 5, 2),
   };
 }
 
