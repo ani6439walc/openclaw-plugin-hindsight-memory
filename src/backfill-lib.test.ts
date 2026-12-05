@@ -86,7 +86,7 @@ describe("backfill planning", () => {
       ]);
 
       const result = await buildBackfillPlan(
-        { dynamicBankId: false, bankId: "test" },
+        { bank: { dynamic: false, id: "test" } },
         {
           openclawRoot: root,
           includeArchive: false,
@@ -110,8 +110,10 @@ describe("backfill planning", () => {
         entries: {
           "hindsight-memory": {
             config: {
-              dynamicBankId: true,
-              dynamicBankGranularity: ["agent", "provider", "channel"],
+              bank: {
+                dynamic: true,
+                granularity: ["agent", "provider", "channel"],
+              },
             },
           },
         },
@@ -218,8 +220,8 @@ describe("backfill planning", () => {
         entries: {
           "hindsight-memory": {
             config: {
-              hindsightApiUrl: "https://hindsight.example.test",
-              hindsightApiToken: {
+              baseUrl: "https://hindsight.example.test",
+              apiKey: {
                 source: "env",
                 provider: "default",
                 id: "HINDSIGHT_API_TOKEN",
@@ -236,14 +238,31 @@ describe("backfill planning", () => {
     );
 
     const fromDotEnv = loadPluginConfigFromOpenClawRoot(root, {});
-    expect(fromDotEnv.hindsightApiToken).toBe("token-from-dotenv");
+    expect(fromDotEnv.apiKey).toBe("token-from-dotenv");
 
     const fromCallerEnv = loadPluginConfigFromOpenClawRoot(root, {
       HINDSIGHT_API_TOKEN: "token-from-env",
     });
-    expect(fromCallerEnv.hindsightApiToken).toBe("token-from-env");
+    expect(fromCallerEnv.apiKey).toBe("token-from-env");
   });
 
+  it.each([
+    { hindsightApiUrl: "https://obsolete.test" },
+    { bank: { id: "valid", prefix: "obsolete" } },
+    { apiKey: { source: "env", id: "MOCK_KEY", extra: true } },
+    null,
+  ])(
+    "rejects invalid offline configuration before resolving references",
+    (config) => {
+      const root = makeTempRoot();
+      writeOpenClawConfig(root, {
+        plugins: { entries: { "hindsight-memory": { config } } },
+      });
+      expect(() =>
+        loadPluginConfigFromOpenClawRoot(root, { MOCK_KEY: "fixture" }),
+      ).toThrow(/Invalid hindsight-memory config/);
+    },
+  );
   it("keeps unresolved SecretRefs non-fatal when loading config for planning", () => {
     const root = makeTempRoot();
     const unresolvedRef = {
@@ -255,17 +274,14 @@ describe("backfill planning", () => {
       plugins: {
         entries: {
           "hindsight-memory": {
-            config: {
-              bankId: "plan-bank",
-              hindsightApiToken: unresolvedRef,
-            },
+            config: { apiKey: unresolvedRef, bank: { id: "plan-bank" } },
           },
         },
       },
     });
 
     const config = loadPluginConfigFromOpenClawRoot(root, {});
-    expect(config.bankId).toBe("plan-bank");
-    expect(config.hindsightApiToken).toEqual(unresolvedRef);
+    expect(config.bank?.id).toBe("plan-bank");
+    expect(config.apiKey).toEqual(unresolvedRef);
   });
 });

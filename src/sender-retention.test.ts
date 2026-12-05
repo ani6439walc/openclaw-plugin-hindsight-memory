@@ -1,6 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
-  configureSenderPrefixStripping,
   DEFAULT_RETAIN_CONTEXT,
   extractRecallQuery,
   extractSenderIdFromText,
@@ -26,8 +25,6 @@ function envelope(sender: unknown, body: string, legacy = false): string {
     history_count: 42,
   })}\n\`\`\`\n\n${body}`;
 }
-
-afterEach(() => configureSenderPrefixStripping(undefined));
 
 describe("per-message retain sender attribution", () => {
   it.each(["not-json", "null", "[]", '{"sender":'])(
@@ -58,7 +55,7 @@ describe("per-message retain sender attribution", () => {
     expect(extractSenderIdFromText(content)).toBeUndefined();
   });
 
-  it.each([{}, { retainToolCalls: false }, { retainFormat: "text" as const }])(
+  it.each([{}, { retain: { toolCalls: false } }])(
     "preserves unfenced Conversation info sender with %j",
     (config) => {
       const content = (sender: unknown, body: string) =>
@@ -78,20 +75,10 @@ describe("per-message retain sender attribution", () => {
 
       expect(result!.transcript).not.toContain("discard-chat");
       expect(result!.transcript).not.toContain("Conversation info");
-      if (config.retainFormat === "text") {
-        expect(result!.transcript).toContain(
-          `[sender: ${JSON.stringify(alice)}]`,
-        );
-        expect(result!.transcript).toContain(
-          `[sender: ${JSON.stringify(bob)}]`,
-        );
-        expect(result!.transcript.match(/\[sender:/g)).toHaveLength(2);
-      } else {
-        const retained = JSON.parse(result!.transcript);
-        expect(
-          retained.map((message: { sender?: unknown }) => message.sender),
-        ).toEqual([alice, bob, undefined]);
-      }
+      const retained = JSON.parse(result!.transcript);
+      expect(
+        retained.map((message: { sender?: unknown }) => message.sender),
+      ).toEqual([alice, bob, undefined]);
     },
   );
 
@@ -114,7 +101,6 @@ describe("per-message retain sender attribution", () => {
   it.each([true, false])(
     "preserves each sender independently with retainToolCalls=%s",
     (retainToolCalls) => {
-      configureSenderPrefixStripping("Alice|Bob");
       const messages = [
         {
           role: "user",
@@ -132,7 +118,7 @@ describe("per-message retain sender attribution", () => {
       const original = structuredClone(messages);
       const result = prepareRetentionTranscript(
         messages,
-        { retainToolCalls },
+        { retain: { toolCalls: retainToolCalls } },
         true,
       );
       const retained = JSON.parse(result!.transcript);
@@ -145,29 +131,10 @@ describe("per-message retain sender attribution", () => {
       expect(result!.transcript).toContain("Mine is still active.");
       expect(result!.transcript).not.toContain("discard-");
       expect(result!.transcript).not.toContain("Conversation info");
-      expect(result!.transcript).not.toContain("Alice: I cancelled");
+      expect(result!.transcript).toContain("Alice: I cancelled");
       expect(messages).toEqual(original);
     },
   );
-
-  it("preserves attribution in legacy text output", () => {
-    const result = prepareRetentionTranscript(
-      [
-        {
-          role: "user",
-          content: envelope(alice, "I cancelled my subscription."),
-        },
-        { role: "user", content: envelope(bob, "Mine is still active.") },
-      ],
-      { retainFormat: "text" },
-      true,
-    );
-
-    expect(result!.transcript).toBe(
-      `[role: user]\n[sender: ${JSON.stringify(alice)}]\nI cancelled my subscription.\n[user:end]\n\n` +
-        `[role: user]\n[sender: ${JSON.stringify(bob)}]\nMine is still active.\n[user:end]`,
-    );
-  });
 
   it("takes the current turn's own sender after excluding earlier turns", () => {
     const result = prepareRetentionTranscript(
@@ -254,7 +221,6 @@ describe("per-message retain sender attribution", () => {
   );
 
   it("does not infer sender from display-name prefixes or arbitrary message JSON", () => {
-    configureSenderPrefixStripping("Alice|Bob");
     const result = prepareRetentionTranscript(
       [
         {

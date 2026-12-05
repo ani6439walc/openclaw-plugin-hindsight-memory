@@ -57,13 +57,14 @@ beforeEach(async () => {
   const api: OpenClawPluginApi = {
     config: {},
     pluginConfig: {
-      hindsightApiUrl: "http://localhost:8888",
-      bankId: "test-bank",
-      dynamicBankId: false,
-      scope: { skipRetainSessions: ["**"] },
-      recallTimeoutMs: 1000,
-      retainQueuePath: join(directory, "queue.jsonl"),
-      logLevel: "error",
+      baseUrl: "http://localhost:8888",
+      bank: { id: "test-bank", dynamic: false },
+      retain: {
+        skipSessions: ["**"],
+        queue: { path: join(directory, "queue.jsonl") },
+      },
+      recall: { timeoutMs: 1000 },
+      logging: { level: "error" },
     },
     registerService: (registered) => {
       service = registered;

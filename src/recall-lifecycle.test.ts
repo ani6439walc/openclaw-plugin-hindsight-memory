@@ -76,7 +76,8 @@ describe("automatic recall service lifecycle", () => {
   let service: OpenClawPluginService;
   let hooks: Map<string, PluginHookHandler<"before_prompt_build">>;
   let directory: string;
-  let api: OpenClawPluginApi;
+  type FixtureApi = OpenClawPluginApi & { pluginConfig?: PluginConfig };
+  let api: FixtureApi;
   const ctx: PluginHookAgentContext = {
     runId: "test-run",
     agentId: "main",
@@ -112,13 +113,14 @@ describe("automatic recall service lifecycle", () => {
       agent: { events: { emitAgentEvent: emit } },
       config: {},
       pluginConfig: {
-        hindsightApiUrl: "http://localhost:8888",
-        bankId: "test-bank",
-        dynamicBankId: false,
-        scope: { skipRetainSessions: ["**"] },
-        recallTimeoutMs: 1000,
-        retainQueuePath: join(directory, "queue.jsonl"),
-        logLevel: "error",
+        baseUrl: "http://localhost:8888",
+        bank: { id: "test-bank", dynamic: false },
+        retain: {
+          skipSessions: ["**"],
+          queue: { path: join(directory, "queue.jsonl") },
+        },
+        recall: { timeoutMs: 1000 },
+        logging: { level: "error" },
       },
       registerService: (registered) => {
         service = registered;
@@ -146,8 +148,11 @@ describe("automatic recall service lifecycle", () => {
       ...api,
       pluginConfig: {
         ...api.pluginConfig,
-        summary: { enabled: true, model: "p/s" },
-        recallPromptPreamble,
+        recall: {
+          ...api.pluginConfig?.recall,
+          summary: { enabled: true, model: "p/s" },
+          ...(recallPromptPreamble ? { preamble: recallPromptPreamble } : {}),
+        },
       },
     };
     plugin.register!(api);
@@ -158,9 +163,12 @@ describe("automatic recall service lifecycle", () => {
   }
 
   async function configureDecision(
-    decision: PluginConfig["decision"],
+    decision: NonNullable<PluginConfig["recall"]>["decision"],
     evaluate?: DecisionRuntimeV1["evaluate"],
-    options: Pick<PluginConfig, "recallContextTurns" | "recallRoles"> & {
+    options: Pick<
+      NonNullable<PluginConfig["recall"]>,
+      "contextTurns" | "roles"
+    > & {
       hookTimeoutMs?: number;
     } = {},
   ) {
@@ -180,9 +188,12 @@ describe("automatic recall service lifecycle", () => {
                 },
               },
             },
-      pluginConfig: { ...api.pluginConfig, ...recallContext, decision },
+      pluginConfig: {
+        ...api.pluginConfig,
+        recall: { ...api.pluginConfig?.recall, ...recallContext, decision },
+      },
       runtime: evaluate ? { decisions: { evaluate } } : undefined,
-    } as OpenClawPluginApi;
+    } as FixtureApi;
     plugin.register!(api);
     await service.start();
     return vi
@@ -206,7 +217,7 @@ describe("automatic recall service lifecycle", () => {
       ...overrides,
     });
     async function configure(
-      turnContextMode: PluginConfig["turnContextMode"],
+      turnContextMode: NonNullable<PluginConfig["recall"]>["turnContextMode"],
       config: PluginConfig = {},
     ) {
       await service.stop();
@@ -230,12 +241,16 @@ describe("automatic recall service lifecycle", () => {
         logger: { ...api.logger, info, debug },
         pluginConfig: {
           ...api.pluginConfig,
-          logLevel: "debug",
-          decision: { enabled: true },
-          turnContextMode,
           ...config,
+          logging: { level: "debug" },
+          recall: {
+            ...api.pluginConfig?.recall,
+            decision: { enabled: true },
+            turnContextMode,
+            ...config.recall,
+          },
         },
-      } as OpenClawPluginApi;
+      } as FixtureApi;
       plugin.register!(api);
       await service.start();
       const recall = vi
@@ -259,8 +274,11 @@ describe("automatic recall service lifecycle", () => {
         registrationMode,
         pluginConfig: {
           ...api.pluginConfig,
-          bankId: registrationMode,
-          turnContextMode: "auto",
+          bank: {
+            ...api.pluginConfig?.bank,
+            ...(registrationMode ? { id: registrationMode } : {}),
+          },
+          recall: { ...api.pluginConfig?.recall, turnContextMode: "auto" },
         },
         lifecycle: { onDispose: (callback) => disposals.push(callback) },
         registerService: vi.fn(),
@@ -303,7 +321,7 @@ describe("automatic recall service lifecycle", () => {
           expect(registry.list()[0]).toBe(active);
           scoped.dispose();
           expect(registry.list()[0]).toBe(active);
-          expect(client.getPluginConfig().bankId).toBe("full");
+          expect(client.getPluginConfig().bank.id).toBe("full");
         } finally {
           owner.dispose();
         }
@@ -347,25 +365,7 @@ describe("automatic recall service lifecycle", () => {
         (await current.prepareTurnContext(makeRequest()))?.ephemeralContext,
       ).toContain("A fixture observation");
     });
-    it.each(["auto", "context-engine"] as const)(
-      "keeps system-position recall on the hook in %s mode",
-      async (mode) => {
-        for (const position of ["prepend", "append"] as const) {
-          const { info } = await configure(mode, {
-            recallInjectionPosition: position,
-          });
-          expect(registry.list()).toEqual([]);
-          expect(info.mock.calls.flat().join(" ")).toContain(
-            "recallInjectionPosition=" + position,
-          );
-          expect(await run()).toEqual({
-            [position + "SystemContext"]: expect.stringContaining(
-              "A fixture observation",
-            ),
-          });
-        }
-      },
-    );
+
     it.each(["auto", "context-engine"] as const)(
       "suppresses all hook work for every CE attempt outcome in %s",
       async (mode) => {
@@ -416,7 +416,7 @@ describe("automatic recall service lifecycle", () => {
     );
     it("prepares the same block and correlated stages as the hook and reuses it across failover", async () => {
       const { evaluate, recall } = await configure("auto", {
-        summary: { enabled: true },
+        recall: { summary: { enabled: true } },
       });
       summarize.mockResolvedValue("Documented answer [memory:fixture]");
       vi.useFakeTimers({ toFake: ["Date"] });
@@ -483,7 +483,7 @@ describe("automatic recall service lifecycle", () => {
       }
     });
     it("maps the run metadata and request overrides, and works without run metadata", async () => {
-      await configure("auto", { summary: { enabled: true } });
+      await configure("auto", { recall: { summary: { enabled: true } } });
       summarize.mockResolvedValue("Evidence");
       const [contributor] = registry.list();
       const request = makeRequest({
@@ -536,7 +536,7 @@ describe("automatic recall service lifecycle", () => {
       expect(emit).not.toHaveBeenCalled();
     });
     it("returns raw evidence at the inner deadline while the 400ms CE signal is still live", async () => {
-      await configure("auto", { summary: { enabled: true } });
+      await configure("auto", { recall: { summary: { enabled: true } } });
       summarize.mockImplementation(() => new Promise(() => {}));
       const signal = AbortSignal.timeout(400);
       const result = await registry
@@ -553,7 +553,7 @@ describe("automatic recall service lifecycle", () => {
       });
     });
     it("suppresses raw fallback when the outer request is cancelled during summary", async () => {
-      await configure("auto", { summary: { enabled: true } });
+      await configure("auto", { recall: { summary: { enabled: true } } });
       const outer = new AbortController();
       const started = deferred<void>();
       summarize.mockImplementation(() => {
@@ -630,9 +630,9 @@ describe("automatic recall service lifecycle", () => {
     const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>();
     api.pluginConfig = {
       ...api.pluginConfig,
-      scope: {
-        ...api.pluginConfig?.scope,
-        skipRecallSessions: ["agent:main:excluded"],
+      recall: {
+        ...api.pluginConfig?.recall,
+        skipSessions: ["agent:main:excluded"],
       },
     };
     const recall = await configureDecision(
@@ -789,8 +789,8 @@ describe("automatic recall service lifecycle", () => {
         decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
       );
     await configureDecision({ enabled: true }, evaluate, {
-      recallContextTurns: 3,
-      recallRoles: ["user", "assistant", "system", "tool"],
+      contextTurns: 3,
+      roles: ["user", "assistant", "system", "tool"],
     });
     await runDecisionTurn("還有呢", [
       { role: "user", content: "Too old" },
@@ -849,7 +849,7 @@ describe("automatic recall service lifecycle", () => {
           decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
         );
       await configureDecision({ enabled: true }, evaluate, {
-        recallContextTurns,
+        contextTurns: recallContextTurns,
       });
       await runDecisionTurn("京都", [
         { role: "user", content: "Earlier question" },
@@ -862,22 +862,22 @@ describe("automatic recall service lifecycle", () => {
 
   it.each([
     {
-      recallRoles: ["user"] as const,
+      roles: ["user"] as const,
       expected: [{ role: "user", text: "Earlier question" }],
     },
-    { recallRoles: ["system", "tool"] as const, expected: undefined },
-    { recallRoles: [] as const, expected: undefined },
+    { roles: ["system", "tool"] as const, expected: undefined },
+    { roles: [] as const, expected: undefined },
   ])(
-    "limits Decision evidence to eligible recallRoles $recallRoles",
-    async ({ recallRoles, expected }) => {
+    "limits Decision evidence to eligible recallRoles $roles",
+    async ({ roles, expected }) => {
       const evaluate = vi
         .fn<DecisionRuntimeV1["evaluate"]>()
         .mockResolvedValue(
           decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
         );
       await configureDecision({ enabled: true }, evaluate, {
-        recallContextTurns: 3,
-        recallRoles: [...recallRoles],
+        contextTurns: 3,
+        roles: [...roles],
       });
       await runDecisionTurn("京都", [
         { role: "user", content: "Earlier question" },
@@ -898,7 +898,7 @@ describe("automatic recall service lifecycle", () => {
         decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
       );
     await configureDecision({ enabled: true }, evaluate, {
-      recallContextTurns: 100,
+      contextTurns: 100,
     });
     const priorQuestions = ["a", "b", "c", "d", "e", "f", "g"];
     await runDecisionTurn("🧠".repeat(2001), [

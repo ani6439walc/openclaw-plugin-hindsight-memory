@@ -1,3 +1,4 @@
+import type { ParsedSecretRef } from "./backfill-secrets.js";
 import type { MinScores } from "@vectorize-io/hindsight-client";
 import type {
   OpenClawPluginApi,
@@ -63,14 +64,6 @@ export interface OpenClawMessage {
   [key: string]: unknown;
 }
 
-/** Session-key exclusions for automatic memory only; explicit tools are unaffected. */
-export interface MemoryScope {
-  /** Skip automatic recall for matching session keys. Default: []; ["**"] disables it globally. */
-  skipRecallSessions?: string[];
-  /** Skip automatic retention for matching session keys. Default: []; ["**"] disables it globally. */
-  skipRetainSessions?: string[];
-}
-
 export type RetainDocumentRotation = "none" | "weekly" | "monthly";
 
 export interface DecisionConfig {
@@ -80,103 +73,52 @@ export interface DecisionConfig {
   minChars?: number;
 }
 
+type MessageRole = "user" | "assistant" | "system" | "tool";
+
 export interface PluginConfig {
-  /** Automatic recall/retain are enabled unless excluded by these session-key globs. */
-  scope?: MemoryScope;
-  /**
-   * Mission for the Reflect operation. Stamped onto the bank's `reflect_mission`
-   * field via createBank() on first use. Has no effect on retain or recall.
-   * Leave unset (or empty) to manage missions out-of-band via the API.
-   */
-  bankMission?: string;
-  /**
-   * Mission for the Retain operation. Steers what gets extracted as facts.
-   * Stamped onto the bank's `retain_mission` field on first use.
-   */
-  retainMission?: string;
-  /**
-   * Mission for observation consolidation. Stamped onto the bank's
-   * `observations_mission` field on first use.
-   */
-  observationsMission?: string;
-  /**
-   * Fact extraction mode stamped onto dynamic/static banks on first use.
-   * Leave unset to keep the Hindsight server default for new banks.
-   */
-  retainExtractionMode?:
-    "concise" | "verbose" | "custom" | "verbatim" | "chunks";
-  /** Toggle observation consolidation for new banks. */
-  enableObservations?: boolean;
-  /** Toggle automatic consolidation scheduling for new banks. */
-  enableAutoConsolidation?: boolean;
-  /** Reflect disposition traits (1–5) stamped on first bank use. */
-  dispositionSkepticism?: number;
-  dispositionLiteralism?: number;
-  dispositionEmpathy?: number;
-  /**
-   * Controlled vocabulary for entity labels. Either a list of attribute defs or
-   * a `{ attributes: [...] }` object — passed through to PATCH /banks/{id}/config
-   * as `entity_labels`. Other shapes are ignored (the server only accepts these two).
-   */
-  entityLabels?: unknown;
-  hindsightApiUrl?: string; // Remote Hindsight HTTP API URL (defaults to HINDSIGHT_API_URL)
-  hindsightApiToken?: string; // API token for external Hindsight API. Configure via SecretRef.
-  dynamicBankId?: boolean; // Enable per-channel memory banks (default: true)
-  bankId?: string; // Static bank ID used when dynamicBankId is false.
-  bankIdPrefix?: string; // Prefix for bank IDs (e.g. 'prod' -> 'prod-slack-C123')
-  agentBankMap?: Record<string, string>; // Explicit agentId -> bankId routing, checked before static/dynamic derivation. Lets a group of agents share one named bank while others keep derived banks. Mapped names are used exactly as given (bankIdPrefix is not applied).
-  retainTags?: string[]; // Tags applied to all retained documents after trimming and deduplication; auto-retain merges these with inline per-message retain-tag directives (e.g. ['source_system:openclaw', 'agent:agentname'])
-  retainSource?: string; // Source written into retained document metadata (default: 'openclaw')
-  retainContext?: string; // Interpretation guidance sent via the retain API context field. Defaults to built-in OpenClaw transcript/routing metadata guidance.
-  dynamicBankGranularity?: Array<"agent" | "provider" | "channel" | "user">; // Fields for bank ID derivation. Default: ['agent', 'channel', 'user']
-  retainRoles?: Array<"user" | "assistant" | "system" | "tool">; // Roles to include in retained transcript. Default: ['user', 'assistant']
-  retainFormat?: "json" | "text"; // Serialization format for retained conversation content. Default: 'json' (structured array of {role, content}); 'text' emits legacy '[role: x] ... [x:end]' markers.
-  retainToolCalls?: boolean; // When true (default) and retainFormat='json', each message's content is an Anthropic-shaped array of typed blocks (text, tool_use, tool_result) including the agent's tool calls and their results. When false, content is a flat string with only text.
-  recallBudget?: "low" | "mid" | "high"; // Recall effort. Default: 'mid'
-  recallMaxTokens?: number; // Max tokens for recall response. Default: 1024
-  recallTypes?: Array<"world" | "experience" | "observation">; // Memory types to recall. Default: ['observation'] — surfaces only the consolidated, deduplicated view (raw world/experience facts can drive the same answer multiple times when many memories say the same thing).
-  preferObservations?: boolean; // When true, recall drops raw facts already consolidated into an observation while keeping unconsolidated ones. Pair with recallTypes including raw types to catch just-retained facts without duplicating consolidated content. Default: false.
-  recallMinScores?: MinScores; // Optional per-stage score floors. Missing fields impose no floor; missing/null result scores pass.
-  recallRoles?: Array<"user" | "assistant" | "system" | "tool">; // Roles to include when composing contextual recall query. Default: ['user', 'assistant']
-  retainEveryNTurns?: number; // Retain every Nth turn (1 = every turn, default: 1). Values > 1 enable chunked retention.
-  retainOverlapTurns?: number; // Extra prior turns included when chunked retention fires (default: 0). Window = retainEveryNTurns + retainOverlapTurns.
-  /**
-   * With append support, "none" (default) uses one document per session (`openclaw:<sessionKey>`).
-   * "weekly" adds an ISO 8601 week suffix (e.g. `:2026-W49`), and "monthly" adds a calendar month suffix (e.g. `:2026-12`).
-   * Periods follow `agents.defaults.userTimezone`, falling back to the host timezone.
-   */
-  retainDocumentRotation?: RetainDocumentRotation;
-  summary?: { enabled?: boolean; model?: string };
-  recallTopK?: number; // Max number of memories to inject. Default: unlimited
-  recallContextTurns?: number; // Number of user turns to include in recall query context. Default: 1 (latest only)
-  recallTimeoutMs?: number; // Timeout for auto-recall in milliseconds. Default: 10000
-  minTriggerChars?: number; // Minimum cleaned current query length in UTF-16 code units. Positive integer; default: 5
-  decision?: DecisionConfig;
-  recallMaxQueryChars?: number; // Max chars for composed recall query. Default: 800
-  recallPromptPreamble?: string; // Prompt preamble placed above recalled memories. Default: built-in guidance text.
-  turnContextMode?: "hook" | "context-engine" | "auto";
-  recallInjectionPosition?: "prepend" | "append" | "user"; // Where to inject recalled memories. 'user' = before user message (default, preserves system prompt cache), 'prepend' = start of system prompt, 'append' = end of system prompt.
-  debug?: boolean; // Enable debug logging (default: false)
-  logLevel?: "off" | "error" | "warning" | "info" | "debug"; // Console log verbosity (default: 'info').
-  logSummaryIntervalMs?: number; // Batch retain/recall log summaries over this interval in ms. 0 = log every event. Default: 300000 (5 min).
-  retainQueuePath?: string; // Queue base path; durable entries are stored in the adjacent .d directory. Existing JSONL is migrated and archived. Default: ~/.openclaw/plugins/hindsight/retain-queue.jsonl
-  retainQueueMaxAgeMs?: number; // Max age in ms for queued items. -1 = keep forever (default: -1)
-  retainQueueFlushIntervalMs?: number; // How often to attempt flushing the queue in ms. Default: 60000 (1 min)
-  /**
-   * Regex source matching a human display-name prefix that some channels
-   * prepend to user text ("Alice: today weather?"). Supply the name part only
-   * (e.g. `Alice|Bob` or `[A-Za-z ]{1,20}`) — the `:` separator and anchoring
-   * are added by the plugin. When set, the prefix is removed from both recall
-   * queries and retained transcripts. Unset (default) strips nothing; an
-   * invalid regex is ignored. (#3070)
-   */
-  senderPrefixPattern?: string;
-  /**
-   * Emit per-hook latency lines (`before_prompt_build` recall RPC time,
-   * `agent_end` retain RPC time, total hook time) at info level so users can
-   * diagnose latency without patching the dist. Default: false.
-   */
-  debugPerfTiming?: boolean;
+  baseUrl?: string;
+  apiKey?: string | ParsedSecretRef;
+  bank?: {
+    dynamic?: boolean;
+    granularity?: Array<"agent" | "channel" | "user" | "provider">;
+    id?: string;
+    agentMap?: Record<string, string>;
+  };
+  recall?: {
+    turnContextMode?: "hook" | "context-engine" | "auto";
+    budget?: "low" | "mid" | "high";
+    maxTokens?: number;
+    topK?: number;
+    types?: Array<"world" | "experience" | "observation">;
+    preferObservations?: boolean;
+    minScores?: MinScores;
+    roles?: MessageRole[];
+    contextTurns?: number;
+    maxQueryChars?: number;
+    minTriggerChars?: number;
+    timeoutMs?: number;
+    preamble?: string;
+    skipSessions?: string[];
+    decision?: DecisionConfig;
+    summary?: { enabled?: boolean; model?: string };
+  };
+  retain?: {
+    roles?: MessageRole[];
+    toolCalls?: boolean;
+    everyNTurns?: number;
+    overlapTurns?: number;
+    documentRotation?: RetainDocumentRotation;
+    tags?: string[];
+    source?: string;
+    context?: string;
+    skipSessions?: string[];
+    queue?: { path?: string; maxAgeMs?: number; flushIntervalMs?: number };
+  };
+  logging?: {
+    level?: "off" | "error" | "warning" | "info" | "debug";
+    summaryIntervalMs?: number;
+    perfTiming?: boolean;
+  };
 }
 
 // -----------------------------------------------------------------------------

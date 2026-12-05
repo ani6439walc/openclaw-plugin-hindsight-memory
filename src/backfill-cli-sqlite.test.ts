@@ -46,7 +46,7 @@ function fixture() {
     JSON.stringify({
       plugins: {
         entries: {
-          "hindsight-memory": { config: { bankId: "raw-config-bank" } },
+          "hindsight-memory": { config: { bank: { id: "raw-config-bank" } } },
         },
       },
     }),
@@ -54,9 +54,8 @@ function fixture() {
   const reader = {
     prepare: vi.fn(async () => ({
       pluginConfig: {
-        dynamicBankId: false,
-        bankId: "prepared-bank",
-        hindsightApiUrl: "http://fake-hindsight.invalid",
+        baseUrl: "http://fake-hindsight.invalid",
+        bank: { dynamic: false, id: "prepared-bank" },
       },
       agentIds: ["main"],
     })),
@@ -238,19 +237,18 @@ describe("SQLite backfill CLI boundary", () => {
     expect(reader.close).toHaveBeenCalledOnce();
   });
 
-  it("skips SecretRef resolution during --dry-run and resolves hindsightApiToken during live run", async () => {
+  it("skips SecretRef resolution during --dry-run and resolves apiKey during live run", async () => {
     const { root, reader } = fixture();
     const resolveSecret = vi.fn(async () => "resolved-secret-token");
     reader.prepare.mockResolvedValue({
       pluginConfig: {
-        dynamicBankId: false,
-        bankId: "prepared-bank",
-        hindsightApiUrl: "http://fake-hindsight.invalid",
-        hindsightApiToken: {
+        baseUrl: "http://fake-hindsight.invalid",
+        apiKey: {
           source: "env",
           provider: "default",
           id: "HINDSIGHT_API_TOKEN",
         } as unknown as string,
+        bank: { dynamic: false, id: "prepared-bank" },
       },
       agentIds: ["main"],
     });
@@ -266,7 +264,7 @@ describe("SQLite backfill CLI boundary", () => {
     await runCli(["--openclaw-root", root, "--include-retained-sqlite"], {
       createSourceReader: () => secretReader,
     });
-    expect(resolveSecret).toHaveBeenCalledExactlyOnceWith("hindsightApiToken");
+    expect(resolveSecret).toHaveBeenCalledExactlyOnceWith("apiKey");
     expect(calls.client).toHaveBeenCalledWith({
       baseUrl: "http://fake-hindsight.invalid",
       apiKey: "resolved-secret-token",

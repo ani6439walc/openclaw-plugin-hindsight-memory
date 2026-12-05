@@ -10,9 +10,7 @@ describe("deriveBankId", () => {
     messageProvider: "slack",
   };
 
-  const baseConfig: PluginConfig = {
-    dynamicBankId: true,
-  };
+  const baseConfig: PluginConfig = { bank: { dynamic: true } };
 
   it("should use default isolation fields when not specified", () => {
     const bankId = deriveBankId(ctx, baseConfig);
@@ -28,7 +26,7 @@ describe("deriveBankId", () => {
   it('should support ["agent", "user"] isolation', () => {
     const config: PluginConfig = {
       ...baseConfig,
-      dynamicBankGranularity: ["agent", "user"],
+      bank: { granularity: ["agent", "user"] },
     };
     const bankId = deriveBankId(ctx, config);
     expect(bankId).toBe("agent-123::user-789");
@@ -37,7 +35,7 @@ describe("deriveBankId", () => {
   it('should support ["user"] isolation', () => {
     const config: PluginConfig = {
       ...baseConfig,
-      dynamicBankGranularity: ["user"],
+      bank: { granularity: ["user"] },
     };
     const bankId = deriveBankId(ctx, config);
     expect(bankId).toBe("user-789");
@@ -46,7 +44,7 @@ describe("deriveBankId", () => {
   it('should support ["agent"] isolation', () => {
     const config: PluginConfig = {
       ...baseConfig,
-      dynamicBankGranularity: ["agent"],
+      bank: { granularity: ["agent"] },
     };
     const bankId = deriveBankId(ctx, config);
     expect(bankId).toBe("agent-123");
@@ -55,7 +53,7 @@ describe("deriveBankId", () => {
   it('should support ["channel"] isolation', () => {
     const config: PluginConfig = {
       ...baseConfig,
-      dynamicBankGranularity: ["channel"],
+      bank: { granularity: ["channel"] },
     };
     const bankId = deriveBankId(ctx, config);
     expect(bankId).toBe("channel-456");
@@ -64,7 +62,7 @@ describe("deriveBankId", () => {
   it('should support ["provider"] isolation', () => {
     const config: PluginConfig = {
       ...baseConfig,
-      dynamicBankGranularity: ["provider"],
+      bank: { granularity: ["provider"] },
     };
     const bankId = deriveBankId(ctx, config);
     expect(bankId).toBe("slack");
@@ -73,16 +71,10 @@ describe("deriveBankId", () => {
   it("should support mixed fields including provider", () => {
     const config: PluginConfig = {
       ...baseConfig,
-      dynamicBankGranularity: ["provider", "user"],
+      bank: { granularity: ["provider", "user"] },
     };
     const bankId = deriveBankId(ctx, config);
     expect(bankId).toBe("slack::user-789");
-  });
-
-  it("should prepend bankIdPrefix if set", () => {
-    const config: PluginConfig = { ...baseConfig, bankIdPrefix: "prod" };
-    const bankId = deriveBankId(ctx, config);
-    expect(bankId).toBe("prod-agent-123::channel-456::user-789");
   });
 
   it("should use fallback values for missing context fields", () => {
@@ -100,27 +92,28 @@ describe("deriveBankId", () => {
     };
     const config: PluginConfig = {
       ...baseConfig,
-      dynamicBankGranularity: ["agent", "channel", "provider"],
+      bank: { granularity: ["agent", "channel", "provider"] },
     };
     const bankId = deriveBankId(ctxWithSession, config);
     expect(bankId).toBe("my-agent::group%3A-100123456%3Atopic%3A7::telegram");
   });
 
   it('should return "openclaw" if dynamicBankId is false', () => {
-    const config: PluginConfig = { dynamicBankId: false };
+    const config: PluginConfig = { bank: { dynamic: false } };
     const bankId = deriveBankId(ctx, config);
     expect(bankId).toBe("openclaw");
   });
 
   it("should return configured bankId when dynamicBankId is false", () => {
     const config: PluginConfig = {
-      dynamicBankId: false,
-      bankId: "shared-bank",
-      bankIdPrefix: "prod",
-      dynamicBankGranularity: ["provider", "user"],
+      bank: {
+        dynamic: false,
+        id: "shared-bank",
+        granularity: ["provider", "user"],
+      },
     };
     const bankId = deriveBankId(ctx, config);
-    expect(bankId).toBe("prod-shared-bank");
+    expect(bankId).toBe("shared-bank");
   });
 
   it("should ignore ctx.channelId when it is a provider name and fall back to sessionKey (issue #854)", () => {
@@ -131,7 +124,7 @@ describe("deriveBankId", () => {
     };
     const config: PluginConfig = {
       ...baseConfig,
-      dynamicBankGranularity: ["agent", "channel"],
+      bank: { granularity: ["agent", "channel"] },
     };
     const bankId = deriveBankId(ctxDiscord, config);
     expect(bankId).toBe("main::channel%3A1472750640760623226");
@@ -171,52 +164,46 @@ describe("deriveBankId with agentBankMap", () => {
 
   it("routes a mapped agent to its bank, ahead of dynamic derivation", () => {
     const config: PluginConfig = {
-      dynamicBankId: true,
-      agentBankMap: { inbound: "ps-technology", limpieza: "ps-limpieza" },
+      bank: {
+        dynamic: true,
+        agentMap: { inbound: "ps-technology", limpieza: "ps-limpieza" },
+      },
     };
     expect(deriveBankId(ctx, config)).toBe("ps-technology");
   });
 
   it("leaves an unmapped agent on its derived bank", () => {
     const config: PluginConfig = {
-      dynamicBankId: true,
-      agentBankMap: { limpieza: "ps-limpieza" },
+      bank: { dynamic: true, agentMap: { limpieza: "ps-limpieza" } },
     };
     expect(deriveBankId(ctx, config)).toBe("inbound::channel-456::user-789");
   });
 
   it("wins over the static bank, so both topologies can coexist", () => {
     const config: PluginConfig = {
-      dynamicBankId: false,
-      bankId: "shared-bank",
-      agentBankMap: { inbound: "ps-technology" },
+      bank: {
+        dynamic: false,
+        id: "shared-bank",
+        agentMap: { inbound: "ps-technology" },
+      },
     };
     expect(deriveBankId(ctx, config)).toBe("ps-technology");
   });
 
   it("leaves an unmapped agent on the static bank", () => {
     const config: PluginConfig = {
-      dynamicBankId: false,
-      bankId: "shared-bank",
-      agentBankMap: { limpieza: "ps-limpieza" },
+      bank: {
+        dynamic: false,
+        id: "shared-bank",
+        agentMap: { limpieza: "ps-limpieza" },
+      },
     };
     expect(deriveBankId(ctx, config)).toBe("shared-bank");
   });
 
-  it("uses the mapped name exactly, without bankIdPrefix", () => {
-    // The operator named this bank; prefixing it would point at a different one.
-    const config: PluginConfig = {
-      dynamicBankId: true,
-      bankIdPrefix: "prod",
-      agentBankMap: { inbound: "ps-technology" },
-    };
-    expect(deriveBankId(ctx, config)).toBe("ps-technology");
-  });
-
   it("resolves the agent id from the session key when the context carries none", () => {
     const config: PluginConfig = {
-      dynamicBankId: true,
-      agentBankMap: { "my-agent": "ps-shared" },
+      bank: { dynamic: true, agentMap: { "my-agent": "ps-shared" } },
     };
     const ctxWithSession: PluginHookAgentContext = {
       sessionKey: "agent:my-agent:telegram:group:-100123456",
@@ -226,8 +213,7 @@ describe("deriveBankId with agentBankMap", () => {
 
   it("falls back to derivation when there is no context to map", () => {
     const config: PluginConfig = {
-      dynamicBankId: true,
-      agentBankMap: { inbound: "ps-technology" },
+      bank: { dynamic: true, agentMap: { inbound: "ps-technology" } },
     };
     expect(deriveBankId(undefined, config)).toBe("openclaw");
   });
@@ -235,7 +221,7 @@ describe("deriveBankId with agentBankMap", () => {
   it("does not inherit bank ids from the prototype chain", () => {
     // An agent literally called "toString" must not pick up Object.prototype's
     // method, which is truthy and is not a bank id.
-    const config: PluginConfig = { dynamicBankId: true, agentBankMap: {} };
+    const config: PluginConfig = { bank: { dynamic: true, agentMap: {} } };
     const ctxNamedLikeAPrototypeKey: PluginHookAgentContext = {
       agentId: "toString",
       channelId: "channel-456",
@@ -250,8 +236,7 @@ describe("deriveBankId with agentBankMap", () => {
     // The backfill CLI builds its config straight from openclaw.json, without
     // normalizeAgentBankMap, so the lookup itself has to reject this.
     const config = {
-      dynamicBankId: true,
-      agentBankMap: { inbound: 42 },
+      bank: { dynamic: true, agentMap: { inbound: 42 } },
     } as unknown as PluginConfig;
     expect(deriveBankId(ctx, config)).toBe("inbound::channel-456::user-789");
   });

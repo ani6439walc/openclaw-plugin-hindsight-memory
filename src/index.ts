@@ -1,5 +1,5 @@
+import { createJsonSchemaValidatorProvider } from "openclaw/plugin-sdk/json-schema-validator";
 import type {
-  DecisionConfig,
   InputProvenance,
   MemoryAudience,
   OpenClawPluginApi,
@@ -34,7 +34,7 @@ import {
 } from "./turn-context-registry.js";
 import { RetainQueue } from "./retain-queue.js";
 import { compileSessionPatterns } from "./session-patterns.js";
-import { normalizeMemoryScope, shouldSkipSession } from "./session-scope.js";
+import { shouldSkipSession } from "./session-scope.js";
 import {
   DECISION_CONTEXT_MAX_CHARS,
   DECISION_CONTEXT_MAX_TOTAL_CHARS,
@@ -178,15 +178,10 @@ export async function executeKnowledgePageAction<Result>(
 }
 
 import {
-  applyConfiguredBankDefaults,
   createAuthorityGuardHandle,
-  hasConfiguredBankDefaults,
-  normalizeDispositionTrait,
-  normalizeEntityLabels,
-  normalizeRetainExtractionMode,
   withAuthorityGuardedClient,
   type AuthorityGuardHandle,
-} from "./bank-defaults.js";
+} from "./authority-guard.js";
 
 type KnowledgeFactType = "world" | "experience" | "observation";
 const KNOWLEDGE_FACT_TYPES: readonly KnowledgeFactType[] = [
@@ -268,10 +263,7 @@ function createInvocationKnowledgeTools(opts: {
   bankId: string;
   userAgent: string;
   guard: AuthorityGuardHandle;
-}): {
-  invocationClient: HindsightClient;
-  rawToolsByName: Map<string, InvocationKnowledgeDelegate>;
-} {
+}): Map<string, InvocationKnowledgeDelegate> {
   const baseClient = new HindsightClient({
     baseUrl: opts.apiUrl,
     apiKey: opts.apiToken,
@@ -290,7 +282,7 @@ function createInvocationKnowledgeTools(opts: {
   );
   const { bankId, guard } = opts;
 
-  const rawToolsByName = new Map<string, InvocationKnowledgeDelegate>([
+  return new Map<string, InvocationKnowledgeDelegate>([
     [
       "agent_knowledge_list_pages",
       {
@@ -505,8 +497,6 @@ function createInvocationKnowledgeTools(opts: {
       },
     ],
   ]);
-
-  return { invocationClient, rawToolsByName };
 }
 
 /**
@@ -557,7 +547,7 @@ export const DEFAULT_RETAIN_CONTEXT =
   "Messages with role 'assistant' are from the AI assistant; first-person statements " +
   "in assistant messages refer to the AI, not the human user. " +
   "Messages with role 'user' may have different speakers. The per-message 'sender' " +
-  "object (id, name, username), also rendered as [sender: {...}] in text transcripts, " +
+  "object (id, name, username) " +
   "provides speaker attribution separate from the model role. Use only its supplied " +
   "fields; do not copy a sender onto other messages or guess missing identities. " +
   "Opaque sender IDs are identifiers, not human names. " +
@@ -565,7 +555,7 @@ export const DEFAULT_RETAIN_CONTEXT =
   "and tags in metadata are also operational routing identifiers, " +
   "not human names, project names, or organizations.";
 
-// Debug logging: silent by default, enable with debug: true or logLevel: 'debug'
+// Debug logs use the configured logging level.
 let debugEnabled = false;
 const debug = (...args: unknown[]) => {
   if (debugEnabled)
@@ -613,9 +603,6 @@ let serviceAbortController: AbortController | null = null;
 // External-API hooks can lazy-initialize before the first service.start(). Keep
 // that hook lifetime cancellable for both recall and retention.
 const preServiceHookController = new AbortController();
-
-// Track which banks have had configured defaults applied (missions + bank config).
-const banksWithDefaultsApplied = new Set<string>();
 
 // In-flight recall deduplication: concurrent recalls for the same bank reuse one promise
 import type { RecallResponse } from "./types.js";
@@ -703,62 +690,8 @@ export function scopeClient(
   };
 }
 
-async function ensureBankDefaultsApplied(
-  bankId: string,
-  config: PluginConfig,
-  options?: {
-    assertAuthorityCurrent?: () => void;
-    rethrowAuthorityError?: () => void;
-    clientOverride?: HindsightClient;
-  },
-): Promise<void> {
-  if (!hasConfiguredBankDefaults(config)) {
-    return;
-  }
-  const activeClient = options?.clientOverride ?? client;
-  if (!activeClient) {
-    return;
-  }
-  if (banksWithDefaultsApplied.has(bankId)) {
-    return;
-  }
-  // Prioritize explicit invocation/audience revocation errors over best-effort
-  // network or AbortError failures so cancelled runs reject instead of warning.
-  let authorityFailure: unknown;
-  const guardedAssertAuthority = options?.assertAuthorityCurrent
-    ? () => {
-        try {
-          options.assertAuthorityCurrent!();
-        } catch (err) {
-          authorityFailure ??= err;
-          throw err;
-        }
-      }
-    : undefined;
-  try {
-    await applyConfiguredBankDefaults(
-      activeClient,
-      bankId,
-      config,
-      guardedAssertAuthority,
-    );
-    options?.rethrowAuthorityError?.();
-    banksWithDefaultsApplied.add(bankId);
-    debug(`[Hindsight] Applied configured defaults for bank: ${bankId}`);
-  } catch (error) {
-    options?.rethrowAuthorityError?.();
-    if (authorityFailure !== undefined) {
-      throw authorityFailure;
-    }
-    options?.assertAuthorityCurrent?.();
-    log.warn(
-      `could not apply bank defaults for ${bankId}: ${error instanceof Error ? error.message : error}`,
-    );
-  }
-}
-
 /**
- * Format a single perf line for the `debugPerfTiming` flag. Pure function so
+ * Format a single perf line for the `logging.perfTiming` option. Pure function so
  * the formatting can be unit-tested without standing up the full hook pipeline.
  * Caller is responsible for stringifying durations with the `ms` suffix —
  * counts and identifiers are rendered as-is.
@@ -862,10 +795,11 @@ export function defaultRetainQueuePath(): string {
 }
 
 function openRetainQueue(pluginConfig: PluginConfig): RetainQueue {
-  const queuePath = pluginConfig.retainQueuePath || defaultRetainQueuePath();
+  const queuePath =
+    pluginConfig.retain?.queue?.path || defaultRetainQueuePath();
   return new RetainQueue({
     filePath: queuePath,
-    maxAgeMs: pluginConfig.retainQueueMaxAgeMs ?? -1,
+    maxAgeMs: pluginConfig.retain?.queue?.maxAgeMs ?? -1,
   });
 }
 
@@ -885,7 +819,7 @@ function initRetainQueue(
       );
     }
     const interval =
-      pluginConfig.retainQueueFlushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
+      pluginConfig.retain?.queue?.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
     if (interval > 0) {
       retainQueueFlushTimer = setInterval(() => {
         void flushRetainQueue(
@@ -969,11 +903,6 @@ export async function flushRetainQueue(
           capability === "supported" ? !operationId : !activeQueue.has(item.id)
         )
           continue;
-        if (!clientOverride && currentPluginConfig) {
-          await ensureBankDefaultsApplied(item.bankId, currentPluginConfig);
-          if (expectedGeneration !== serviceGeneration || signal?.aborted)
-            return;
-        }
         if (!activeQueue.has(item.id)) continue;
         await activeClient.retain(item.bankId, item.content, {
           documentId: item.documentId,
@@ -1064,12 +993,8 @@ async function initializeConnection(
 ): Promise<string> {
   await checkExternalApiHealth(options.baseUrl, options.apiKey);
   await detectAppendCapability(options.baseUrl, options.apiKey);
-  banksWithDefaultsApplied.clear();
   client = new HindsightClient(options);
   const defaultBankId = deriveBankId(undefined, config);
-  if (usesStaticBank(config)) {
-    await ensureBankDefaultsApplied(defaultBankId, config);
-  }
   isInitialized = true;
   return defaultBankId;
 }
@@ -1145,24 +1070,14 @@ function createClientBridge() {
     },
     /**
      * Get a bank-scoped client handle for a specific agent context.
-     * Derives the bank ID from the context for per-channel isolation and
-     * ensures the bank mission is set on first use.
+     * Derives the bank ID from the context for per-channel isolation.
      */
     getClientForContext: async (
       ctx: PluginHookAgentContext | undefined,
     ): Promise<BankScopedClient | null> => {
       if (!client) return null;
       const config = currentPluginConfig || {};
-      // deriveBankId already returns the static bank when dynamicBankId is false,
-      // so the branch that used to stand here was redundant — and it routed around
-      // the agentBankMap lookup for static configs. (#3890)
-      const bankId = deriveBankId(ctx, config);
-      const scoped = scopeClient(client, bankId);
-
-      // Stamp configured defaults onto this bank on first use (recall or retain).
-      await ensureBankDefaultsApplied(bankId, config);
-
-      return scoped;
+      return scopeClient(client, deriveBankId(ctx, config));
     },
     getPluginConfig: () => currentPluginConfig,
   };
@@ -1187,20 +1102,20 @@ const DEFAULT_DYNAMIC_BANK_GRANULARITY: Array<
 const loggedSkipSessions = new Set<string>();
 
 function getConfiguredBankId(pluginConfig: PluginConfig): string | undefined {
-  if (typeof pluginConfig.bankId !== "string") {
+  if (typeof pluginConfig.bank?.id !== "string") {
     return undefined;
   }
 
-  const trimmed = pluginConfig.bankId.trim();
+  const trimmed = pluginConfig.bank.id.trim();
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function usesStaticBank(pluginConfig: PluginConfig): boolean {
-  return pluginConfig.dynamicBankId === false;
+  return pluginConfig.bank?.dynamic === false;
 }
 
 /**
- * Normalise the optional `agentBankMap` (agentId -> bankId).
+ * Normalise the optional `bank.agentMap` (agentId -> bankId).
  *
  * The value comes from user-edited config, so an entry whose bank is not a
  * non-empty string is dropped rather than trusted — an empty one would otherwise
@@ -1213,7 +1128,7 @@ export function normalizeAgentBankMap(
   if (!input || typeof input !== "object" || Array.isArray(input))
     return undefined;
 
-  const normalized: Record<string, string> = {};
+  const normalized: Record<string, string> = Object.create(null);
   const dropped: string[] = [];
   for (const [agentId, bankId] of Object.entries(
     input as Record<string, unknown>,
@@ -1232,7 +1147,7 @@ export function normalizeAgentBankMap(
   // Silently dropped config keys have bitten this plugin before (#1443), so say so.
   if (dropped.length > 0) {
     log.warn(
-      `agentBankMap: ignoring ${dropped.length} entr${dropped.length === 1 ? "y" : "ies"} with a missing or blank bank id (${dropped.join(", ")})`,
+      `bank.agentMap: ignoring ${dropped.length} entr${dropped.length === 1 ? "y" : "ies"} with a missing or blank bank id (${dropped.join(", ")})`,
     );
   }
 
@@ -1242,16 +1157,15 @@ export function normalizeAgentBankMap(
 /**
  * The bank an agent is explicitly mapped to, if any.
  *
- * `agentBankMap` exists so one gateway can mix topologies: several agents share a
+ * `bank.agentMap` exists so one gateway can mix topologies: several agents share a
  * named bank while the rest keep their derived per-agent/channel/user banks
- * (#3890). The mapped name is used exactly as configured — `bankIdPrefix` is
- * deliberately not applied, because the operator named this bank themselves.
+ * (#3890). The mapped name identifies the pre-created bank.
  */
 function mappedBankIdForAgent(
   ctx: PluginHookAgentContext | undefined,
   pluginConfig: PluginConfig,
 ): string | undefined {
-  const map = pluginConfig.agentBankMap;
+  const map = pluginConfig.bank?.agentMap;
   if (!map || !ctx) return undefined;
 
   const resolvedCtx = resolveSessionIdentity(ctx);
@@ -1265,28 +1179,14 @@ function mappedBankIdForAgent(
   // truthy and is not a bank id.
   if (!agentId || !Object.hasOwn(map, agentId)) return undefined;
 
-  // Re-check the value instead of trusting the caller to have normalised it: the
-  // backfill CLI builds its PluginConfig straight from openclaw.json and never
-  // passes through normalizeAgentBankMap, so it would otherwise back-fill into a
-  // differently-trimmed bank than the live gateway writes to.
   const mapped = map[agentId];
   return typeof mapped === "string" && mapped.trim().length > 0
     ? mapped.trim()
     : undefined;
 }
 
-function getDefaultBankId(pluginConfig: PluginConfig): string {
-  return pluginConfig.bankIdPrefix
-    ? `${pluginConfig.bankIdPrefix}-${DEFAULT_BANK_NAME}`
-    : DEFAULT_BANK_NAME;
-}
-
 function getStaticBankId(pluginConfig: PluginConfig): string {
-  const configuredBankId = getConfiguredBankId(pluginConfig);
-  const baseBankId = configuredBankId || DEFAULT_BANK_NAME;
-  return pluginConfig.bankIdPrefix
-    ? `${pluginConfig.bankIdPrefix}-${baseBankId}`
-    : baseBankId;
+  return getConfiguredBankId(pluginConfig) || DEFAULT_BANK_NAME;
 }
 
 /**
@@ -1696,44 +1596,6 @@ const RUNTIME_OPAQUE_ID_LINE_RE = /^(?:om|ou|oc)_[A-Za-z0-9_-]+$/i;
 const RUNTIME_OPAQUE_SENDER_PREFIX_RE =
   /^\s*(?:om|ou|oc)_[A-Za-z0-9_-]+\s*:\s*/i;
 
-// Opt-in display-name prefix stripping (#3070). Some channels prepend a human
-// display name to the user text ("Alice: today weather?"), which pollutes both
-// the recall query and the retained transcript (the name gets extracted as a
-// fact). No payload field carries the display name, and a generic `Word:`
-// heuristic would eat ordinary user text ("计划: 今天修 retain 污染"), so the
-// pattern is operator-supplied. Unset = byte-identical to the old behaviour.
-// One process-global compiled pattern, armed from getPluginConfig(): the host
-// holds a single hindsight config, so every session in the process
-// shares it. Compile per config if that ever stops being true.
-let senderPrefixRe: RegExp | undefined;
-let senderPrefixSource: string | undefined;
-
-/**
- * Set (or clear) the display-name prefix pattern stripped by
- * {@link stripRuntimeEnvelope}. The pattern is the name alternation only
- * (e.g. `Alice|Bob` or `[A-Za-z ]{1,20}`); the anchor, surrounding whitespace
- * and the `:` separator are supplied here. An invalid regex fails closed:
- * stripping stays off and nothing throws.
- */
-export function configureSenderPrefixStripping(
-  pattern: string | undefined,
-): void {
-  if (pattern === senderPrefixSource) return; // no recompile, and no repeat warn
-  senderPrefixSource = pattern;
-  if (!pattern) {
-    senderPrefixRe = undefined;
-    return;
-  }
-  try {
-    senderPrefixRe = new RegExp(`^\\s*(?:${pattern})\\s*:\\s*`);
-  } catch (error) {
-    senderPrefixRe = undefined;
-    log.warn(
-      `ignoring invalid senderPrefixPattern ${JSON.stringify(pattern)}: ${error}`,
-    );
-  }
-}
-
 /**
  * Strip inline OpenClaw/Feishu runtime headers that can appear before user text.
  * These identifiers are routing/runtime metadata, not semantic conversation content.
@@ -1750,8 +1612,7 @@ export function stripRuntimeEnvelope(content: string): string {
     );
   });
 
-  const stripped = kept.join("\n").replace(RUNTIME_OPAQUE_SENDER_PREFIX_RE, "");
-  return senderPrefixRe ? stripped.replace(senderPrefixRe, "") : stripped;
+  return kept.join("\n").replace(RUNTIME_OPAQUE_SENDER_PREFIX_RE, "");
 }
 
 /**
@@ -2191,7 +2052,7 @@ function logSkipOnce(
   loggedSkipSessions.add(cacheKey);
   const hint =
     reason.kind === "final"
-      ? ". If unexpected, set dynamicBankGranularity to ['agent','channel','user'] or use static banking (dynamicBankId: false + bankId: '<name>')"
+      ? ". If unexpected, set bank.granularity to ['agent','channel','user'] or use static banking (bank.dynamic: false + bank.id: '<name>')"
       : "";
   log.info(
     `Skipping ${operation} on session '${sessionKey}': ${reason.detail}${hint}`,
@@ -2296,14 +2157,13 @@ export function resolveAndCacheIdentity(
   // a real surface (telegram, webchat, …) and statically-banked setups were
   // silently skipped on every turn. (#1541)
   const granularity =
-    options.pluginConfig?.dynamicBankGranularity ??
-    DEFAULT_DYNAMIC_BANK_GRANULARITY;
+    options.pluginConfig?.bank?.granularity ?? DEFAULT_DYNAMIC_BANK_GRANULARITY;
   const bankRoutingDependsOnSurface =
     granularity.includes("channel") || granularity.includes("provider");
   const staticBanking =
-    options.pluginConfig?.dynamicBankId === false &&
-    typeof options.pluginConfig?.bankId === "string" &&
-    options.pluginConfig.bankId.length > 0;
+    options.pluginConfig?.bank?.dynamic === false &&
+    typeof options.pluginConfig?.bank?.id === "string" &&
+    options.pluginConfig.bank?.id.length > 0;
   // A mapped agent is pinned the same way a static bank is: its bank comes from
   // the map, not from the dispatch surface, so a surface mismatch cannot route
   // the turn into the wrong bank and must not skip it. (#3890)
@@ -2378,28 +2238,28 @@ export function getIdentitySkipReason(
   // exist to keep the default multi-tenant bank from being polluted by CLI/main
   // sessions that lack a stable identity. They should NOT fire when the user has
   // explicitly opted into a routing scheme that expects those sessions:
-  //   - dynamicBankGranularity includes 'agent' (the default) → each agent
+  //   - bank.granularity includes 'agent' (the default) → each agent
   //     (including 'main') gets its own bank
-  //   - dynamicBankId === false with a configured bankId → user pinned a single
+  //   - bank.dynamic === false with a configured bankId → user pinned a single
   //     named bank and wants every session retained into it
-  // When dynamicBankGranularity is unset, the default is ["agent","channel","user"]
+  // When bank.granularity is unset, the default is ["agent","channel","user"]
   // which includes "agent", so agentBanking defaults to true to match deriveBankId.
-  const granularity = pluginConfig?.dynamicBankGranularity?.length
-    ? pluginConfig.dynamicBankGranularity
+  const granularity = pluginConfig?.bank?.granularity?.length
+    ? pluginConfig.bank?.granularity
     : DEFAULT_DYNAMIC_BANK_GRANULARITY;
   const agentBanking = granularity.includes("agent");
   const staticBanking =
-    pluginConfig?.dynamicBankId === false &&
-    typeof pluginConfig?.bankId === "string" &&
-    pluginConfig.bankId.length > 0;
-  //   - the agent has an explicit agentBankMap entry → the operator named that
+    pluginConfig?.bank?.dynamic === false &&
+    typeof pluginConfig?.bank?.id === "string" &&
+    pluginConfig.bank?.id.length > 0;
+  //   - the agent has an explicit bank.agentMap entry → the operator named that
   //     bank for this agent, so its sessions belong there too (#3890)
   const mappedBanking =
     pluginConfig !== undefined &&
     mappedBankIdForAgent(resolvedCtx, pluginConfig) !== undefined;
   const allowCliSessions = agentBanking || staticBanking || mappedBanking;
   const userScopedBanking =
-    pluginConfig?.dynamicBankId !== false &&
+    pluginConfig?.bank?.dynamic !== false &&
     !mappedBanking &&
     granularity.includes("user");
   // Never invent an ambient `agent-user:<agentId>` sender on a user-scoped
@@ -2823,7 +2683,7 @@ function setCappedMapValue<K, V>(map: Map<K, V>, key: K, value: V): void {
 
 /**
  * Derive a bank ID from the agent context.
- * Uses configurable dynamicBankGranularity to determine bank segmentation.
+ * Uses configurable bank.granularity to determine bank segmentation.
  * Falls back to default bank when context is unavailable.
  */
 export function deriveBankId(
@@ -2839,18 +2699,18 @@ export function deriveBankId(
     return mappedBankId;
   }
 
-  if (pluginConfig.dynamicBankId === false) {
+  if (pluginConfig.bank?.dynamic === false) {
     return getStaticBankId(pluginConfig);
   }
 
   // When no context is available, fall back to the static default bank.
   if (!ctx) {
-    return getDefaultBankId(pluginConfig);
+    return DEFAULT_BANK_NAME;
   }
 
   const resolvedCtx = resolveSessionIdentity(ctx);
-  const fields = pluginConfig.dynamicBankGranularity?.length
-    ? pluginConfig.dynamicBankGranularity
+  const fields = pluginConfig.bank?.granularity?.length
+    ? pluginConfig.bank?.granularity
     : DEFAULT_DYNAMIC_BANK_GRANULARITY;
 
   // Validate field names at runtime — typos silently produce 'unknown' segments
@@ -2858,7 +2718,7 @@ export function deriveBankId(
   for (const f of fields) {
     if (!validFields.has(f)) {
       log.warn(
-        `unknown dynamicBankGranularity field "${f}" — will resolve to "unknown". Valid: agent, channel, user, provider`,
+        `unknown bank.granularity field "${f}" — will resolve to "unknown". Valid: agent, channel, user, provider`,
       );
     }
   }
@@ -2893,17 +2753,15 @@ export function deriveBankId(
     .map((f) => encodeURIComponent(fieldMap[f] || "unknown"))
     .join("::");
 
-  return pluginConfig.bankIdPrefix
-    ? `${pluginConfig.bankIdPrefix}-${baseBankId}`
-    : baseBankId;
+  return baseBankId;
 }
 
 function usesUserScopedBanking(pluginConfig: PluginConfig): boolean {
   if (usesStaticBank(pluginConfig)) {
     return false;
   }
-  const granularity = pluginConfig.dynamicBankGranularity?.length
-    ? pluginConfig.dynamicBankGranularity
+  const granularity = pluginConfig.bank?.granularity?.length
+    ? pluginConfig.bank?.granularity
     : DEFAULT_DYNAMIC_BANK_GRANULARITY;
   return granularity.includes("user");
 }
@@ -2960,7 +2818,7 @@ function validateMemoryAudienceForToolContext(
 /**
  * Resolve the Hindsight bank for knowledge tools using host-prepared authority
  * (`memoryAudience` for session turns, explicit host fields for non-session
- * invocations, and explicit static/`agentBankMap` sharing policies).
+ * invocations, and explicit static/`bank.agentMap` sharing policies).
  */
 export function resolveBankIdForKnowledgeTools(
   toolCtx: OpenClawPluginToolContext,
@@ -2984,7 +2842,7 @@ export function resolveBankIdForKnowledgeTools(
     };
   }
 
-  // Deliberate `agentBankMap` sharing policy: an explicitly mapped agent's bank
+  // Deliberate `bank.agentMap` sharing policy: an explicitly mapped agent's bank
   // is named by the operator and does not depend on session/user partitioning. (#3890)
   const candidateAgentId =
     normalizeNonEmptyString(audience?.agentId) ??
@@ -3003,8 +2861,8 @@ export function resolveBankIdForKnowledgeTools(
     return { bankId: getStaticBankId(pluginConfig), resolvedCtx: undefined };
   }
 
-  const granularity = pluginConfig.dynamicBankGranularity?.length
-    ? pluginConfig.dynamicBankGranularity
+  const granularity = pluginConfig.bank?.granularity?.length
+    ? pluginConfig.bank?.granularity
     : DEFAULT_DYNAMIC_BANK_GRANULARITY;
 
   let resolvedCtx: PluginHookAgentContext | undefined;
@@ -3019,7 +2877,7 @@ export function resolveBankIdForKnowledgeTools(
         resolvedCtx: undefined,
         identityError:
           "Hindsight knowledge tools skipped: missing host-prepared memoryAudience for session dynamic bank routing. " +
-          "Configure static banking (dynamicBankId: false + bankId) or agentBankMap if shared bank access without a session memory audience is intended.",
+          "Configure static banking (bank.dynamic: false + bank.id) or bank.agentMap if shared bank access without a session memory audience is intended.",
       };
     }
 
@@ -3112,7 +2970,7 @@ export function resolveBankIdForKnowledgeTools(
           "Knowledge tools use the same per-user memory bank as auto-recall/retain.",
       };
     }
-    if (bankId === getDefaultBankId(pluginConfig)) {
+    if (bankId === DEFAULT_BANK_NAME) {
       return {
         bankId,
         resolvedCtx,
@@ -3160,23 +3018,32 @@ export function formatMemories(results: MemoryResult[]): string {
     .join("\n\n");
 }
 
+export function resolveApiUrl(
+  baseUrl: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const apiUrl = baseUrl?.trim() || env.HINDSIGHT_API_URL?.trim();
+  if (!apiUrl) {
+    throw new Error(
+      "Hindsight remote API URL is required: configure plugins.entries.hindsight-memory.config.baseUrl or set HINDSIGHT_API_URL",
+    );
+  }
+  return apiUrl;
+}
+
 export function detectExternalApi(
   pluginConfig?: PluginConfig,
   env: NodeJS.ProcessEnv = process.env,
-): {
-  apiUrl: string;
-  apiToken: string | null;
-} {
-  const apiUrl =
-    pluginConfig?.hindsightApiUrl?.trim() || env.HINDSIGHT_API_URL?.trim();
-  if (!apiUrl) {
-    throw new Error(
-      "Hindsight remote API URL is required: configure plugins.entries.hindsight-memory.config.hindsightApiUrl or set HINDSIGHT_API_URL",
-    );
-  }
+): { apiUrl: string; apiToken: string | null } {
+  const apiUrl = resolveApiUrl(pluginConfig?.baseUrl, env);
+  if (pluginConfig?.apiKey && typeof pluginConfig.apiKey !== "string")
+    throw new Error("Hindsight apiKey SecretRef is unresolved");
   return {
     apiUrl,
-    apiToken: pluginConfig?.hindsightApiToken ?? null,
+    apiToken:
+      typeof pluginConfig?.apiKey === "string"
+        ? pluginConfig.apiKey
+        : (env.HINDSIGHT_API_TOKEN ?? null),
   };
 }
 
@@ -3500,199 +3367,86 @@ export function normalizeRetainTags(value: unknown): string[] {
   return normalized;
 }
 
-export function getPluginConfig(
-  api: Pick<OpenClawPluginApi, "pluginConfig">,
-): PluginConfig & {
-  minTriggerChars: number;
-  decision: Required<DecisionConfig>;
-} {
-  const config = (api.pluginConfig ?? {}) as PluginConfig;
+const configValidator = createJsonSchemaValidatorProvider({
+  dialect: "draft7",
+  formats: new Map(),
+}).getValidator(
+  createRequire(import.meta.url)("../openclaw.plugin.json").configSchema,
+);
 
-  const removedSetting = [
-    "enableTools",
-    "enableKnowledgeTools",
-    "autoRecall",
-    "autoRetain",
-    "excludeProviders",
-    "ignoreSessionPatterns",
-    "statelessSessionPatterns",
-    "skipStatelessSessions",
-    "operationalSessionPolicy",
-  ].find((key) => Object.hasOwn(config, key));
-  if (removedSetting) {
-    throw new Error(
-      `${removedSetting} has been removed. Tools are always enabled; migrate automatic memory exclusions to scope.skipRecallSessions and scope.skipRetainSessions. Provider exclusions require an explicit session-pattern migration.`,
-    );
+export function getPluginConfig(api: Pick<OpenClawPluginApi, "pluginConfig">) {
+  return parsePluginConfig(api.pluginConfig);
+}
+
+export function parsePluginConfig(raw: unknown = {}) {
+  if (!configValidator.check(raw)) {
+    const details = configValidator
+      .errors(raw)
+      .map((error) =>
+        [
+          error.instancePath || "config",
+          error.message,
+          error.params?.additionalProperties,
+        ]
+          .filter(Boolean)
+          .join(" "),
+      );
+    throw new Error("Invalid hindsight-memory config: " + details.join("; "));
   }
-  const mode = config.turnContextMode;
-  if (
-    mode !== undefined &&
-    mode !== "hook" &&
-    mode !== "context-engine" &&
-    mode !== "auto"
-  )
-    throw new Error("turnContextMode must be hook, context-engine, or auto");
-  const scope = normalizeMemoryScope(config.scope);
-
-  const senderPrefixPattern =
-    typeof config.senderPrefixPattern === "string" &&
-    config.senderPrefixPattern.trim().length > 0
-      ? config.senderPrefixPattern.trim()
-      : undefined;
-  // Arm the shared stripper used by every recall/retain text path (#3070).
-  configureSenderPrefixStripping(senderPrefixPattern);
-
-  // No default fallback for missions: if the user doesn't set one, the plugin
-  // does not stamp anything. This lets per-bank missions written via the API
-  // (PATCH /banks/{id}) survive gateway restarts. (#1270)
+  const { baseUrl, apiKey, bank, recall, retain, logging } =
+    raw as PluginConfig;
   return {
-    scope,
-    bankMission:
-      typeof config.bankMission === "string" && config.bankMission.length > 0
-        ? config.bankMission
-        : undefined,
-    retainMission:
-      typeof config.retainMission === "string" &&
-      config.retainMission.length > 0
-        ? config.retainMission
-        : undefined,
-    observationsMission:
-      typeof config.observationsMission === "string" &&
-      config.observationsMission.length > 0
-        ? config.observationsMission
-        : undefined,
-    retainExtractionMode: normalizeRetainExtractionMode(
-      config.retainExtractionMode,
-    ),
-    enableObservations:
-      typeof config.enableObservations === "boolean"
-        ? config.enableObservations
-        : undefined,
-    enableAutoConsolidation:
-      typeof config.enableAutoConsolidation === "boolean"
-        ? config.enableAutoConsolidation
-        : undefined,
-    dispositionSkepticism: normalizeDispositionTrait(
-      config.dispositionSkepticism,
-    ),
-    dispositionLiteralism: normalizeDispositionTrait(
-      config.dispositionLiteralism,
-    ),
-    dispositionEmpathy: normalizeDispositionTrait(config.dispositionEmpathy),
-    entityLabels: normalizeEntityLabels(config.entityLabels),
-    hindsightApiUrl: config.hindsightApiUrl,
-    hindsightApiToken: config.hindsightApiToken,
-    // Dynamic bank ID options (default: enabled)
-    dynamicBankId: config.dynamicBankId !== false,
-    bankId:
-      typeof config.bankId === "string" && config.bankId.trim().length > 0
-        ? config.bankId.trim()
-        : undefined,
-    bankIdPrefix: config.bankIdPrefix,
-    agentBankMap: normalizeAgentBankMap(config.agentBankMap),
-    retainTags: normalizeRetainTags(config.retainTags),
-    retainSource:
-      typeof config.retainSource === "string" &&
-      config.retainSource.trim().length > 0
-        ? config.retainSource.trim()
-        : undefined,
-    retainContext:
-      typeof config.retainContext === "string" &&
-      config.retainContext.trim().length > 0
-        ? config.retainContext.trim()
-        : DEFAULT_RETAIN_CONTEXT,
-    dynamicBankGranularity: Array.isArray(config.dynamicBankGranularity)
-      ? config.dynamicBankGranularity
-      : DEFAULT_DYNAMIC_BANK_GRANULARITY,
-    retainRoles: Array.isArray(config.retainRoles)
-      ? config.retainRoles
-      : undefined,
-    retainFormat: config.retainFormat === "text" ? "text" : "json",
-    retainToolCalls: config.retainToolCalls !== false,
-    summary: {
-      enabled: config.summary?.enabled === true,
-      model: normalizeNonEmptyString(config.summary?.model),
+    baseUrl,
+    apiKey,
+    bank: {
+      dynamic: bank?.dynamic ?? true,
+      granularity: bank?.granularity ?? DEFAULT_DYNAMIC_BANK_GRANULARITY,
+      id: bank?.id?.trim() || DEFAULT_BANK_NAME,
+      agentMap: normalizeAgentBankMap(bank?.agentMap) ?? {},
     },
-    recallBudget: config.recallBudget || "mid",
-    recallMaxTokens: config.recallMaxTokens || 1024,
-    recallTypes: Array.isArray(config.recallTypes)
-      ? config.recallTypes
-      : ["observation"],
-    preferObservations: config.preferObservations === true, // Default: false — backward compatible
-    recallMinScores: config.recallMinScores,
-    recallRoles: Array.isArray(config.recallRoles)
-      ? config.recallRoles
-      : ["user", "assistant"],
-    retainEveryNTurns:
-      typeof config.retainEveryNTurns === "number" &&
-      config.retainEveryNTurns >= 1
-        ? config.retainEveryNTurns
-        : 1,
-    retainOverlapTurns:
-      typeof config.retainOverlapTurns === "number" &&
-      config.retainOverlapTurns >= 0
-        ? config.retainOverlapTurns
-        : 0,
-    retainDocumentRotation:
-      config.retainDocumentRotation === "weekly" ||
-      config.retainDocumentRotation === "monthly"
-        ? config.retainDocumentRotation
-        : "none",
-    recallTopK:
-      typeof config.recallTopK === "number" ? config.recallTopK : undefined,
-    recallContextTurns:
-      typeof config.recallContextTurns === "number" &&
-      config.recallContextTurns >= 1
-        ? config.recallContextTurns
-        : 1,
-    minTriggerChars:
-      typeof config.minTriggerChars === "number" &&
-      Number.isInteger(config.minTriggerChars) &&
-      config.minTriggerChars >= 1
-        ? config.minTriggerChars
-        : 5,
-    decision: resolveDecisionConfig(config.decision),
-    recallMaxQueryChars:
-      typeof config.recallMaxQueryChars === "number" &&
-      config.recallMaxQueryChars >= 1
-        ? config.recallMaxQueryChars
-        : 800,
-    recallPromptPreamble:
-      typeof config.recallPromptPreamble === "string" &&
-      config.recallPromptPreamble.trim().length > 0
-        ? config.recallPromptPreamble
-        : undefined,
-    turnContextMode: mode ?? "hook",
-    recallInjectionPosition:
-      typeof config.recallInjectionPosition === "string" &&
-      ["prepend", "append", "user"].includes(config.recallInjectionPosition)
-        ? (config.recallInjectionPosition as PluginConfig["recallInjectionPosition"])
-        : "user",
-    recallTimeoutMs:
-      typeof config.recallTimeoutMs === "number" &&
-      config.recallTimeoutMs >= 1000
-        ? config.recallTimeoutMs
-        : undefined,
-    debug: config.debug ?? false,
-    debugPerfTiming: config.debugPerfTiming === true,
-    // Retain queue: kept off the strict whitelist before — user values were
-    // silently dropped before queue init read them. (#1443)
-    retainQueuePath:
-      typeof config.retainQueuePath === "string" &&
-      config.retainQueuePath.trim().length > 0
-        ? config.retainQueuePath
-        : undefined,
-    retainQueueMaxAgeMs:
-      typeof config.retainQueueMaxAgeMs === "number"
-        ? config.retainQueueMaxAgeMs
-        : undefined,
-    retainQueueFlushIntervalMs:
-      typeof config.retainQueueFlushIntervalMs === "number" &&
-      config.retainQueueFlushIntervalMs > 0
-        ? config.retainQueueFlushIntervalMs
-        : undefined,
-    senderPrefixPattern,
-  };
+    recall: {
+      ...recall,
+      turnContextMode: recall?.turnContextMode ?? "hook",
+      budget: recall?.budget ?? "mid",
+      maxTokens: recall?.maxTokens ?? 1024,
+      types: recall?.types ?? ["observation"],
+      preferObservations: recall?.preferObservations ?? false,
+      roles: recall?.roles ?? ["user", "assistant"],
+      contextTurns: recall?.contextTurns ?? 1,
+      maxQueryChars: recall?.maxQueryChars ?? 800,
+      minTriggerChars: recall?.minTriggerChars ?? 5,
+      timeoutMs: recall?.timeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS,
+      preamble: normalizeNonEmptyString(recall?.preamble),
+      skipSessions: recall?.skipSessions ?? [],
+      decision: resolveDecisionConfig(recall?.decision),
+      summary: {
+        enabled: recall?.summary?.enabled ?? false,
+        model: normalizeNonEmptyString(recall?.summary?.model),
+      },
+    },
+    retain: {
+      roles: retain?.roles ?? ["user", "assistant"],
+      toolCalls: retain?.toolCalls ?? true,
+      everyNTurns: retain?.everyNTurns ?? 1,
+      overlapTurns: retain?.overlapTurns ?? 0,
+      documentRotation: retain?.documentRotation ?? "none",
+      tags: normalizeRetainTags(retain?.tags),
+      source: retain?.source?.trim() || "openclaw",
+      context: retain?.context?.trim() || DEFAULT_RETAIN_CONTEXT,
+      skipSessions: retain?.skipSessions ?? [],
+      queue: {
+        path: normalizeNonEmptyString(retain?.queue?.path),
+        maxAgeMs: retain?.queue?.maxAgeMs ?? -1,
+        flushIntervalMs:
+          retain?.queue?.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS,
+      },
+    },
+    logging: {
+      level: logging?.level ?? "info",
+      summaryIntervalMs: logging?.summaryIntervalMs ?? 300_000,
+      perfTiming: logging?.perfTiming ?? false,
+    },
+  } satisfies PluginConfig;
 }
 
 // Registration guard: WeakSet keyed by api instance to prevent double-registration
@@ -3715,10 +3469,10 @@ function registerPlugin(api: OpenClawPluginApi) {
     // Get plugin config first (needed for debug flag and service registration)
     const pluginConfig = getPluginConfig(api);
     const skipRecallPatterns = compileSessionPatterns(
-      pluginConfig.scope?.skipRecallSessions ?? [],
+      pluginConfig.recall.skipSessions,
     );
     const skipRetainPatterns = compileSessionPatterns(
-      pluginConfig.scope?.skipRetainSessions ?? [],
+      pluginConfig.retain.skipSessions,
     );
     // Invalid config must not mark the API as registered and prevent a retry.
     _registeredApis.add(api);
@@ -3728,12 +3482,11 @@ function registerPlugin(api: OpenClawPluginApi) {
       // Discovery can reuse this module or load its own copy in the same process.
       currentPluginConfig = pluginConfig;
       (globalThis as any).__hindsightClient = clientBridge;
-      debugEnabled = pluginConfig.debug ?? pluginConfig.logLevel === "debug";
+      debugEnabled = pluginConfig.logging.level === "debug";
       if (api.logger) setApiLogger(api.logger);
       configureLogger({
-        logLevel:
-          pluginConfig.logLevel ?? (pluginConfig.debug ? "debug" : "info"),
-        logSummaryIntervalMs: pluginConfig.logSummaryIntervalMs,
+        logLevel: pluginConfig.logging.level,
+        logSummaryIntervalMs: pluginConfig.logging.summaryIntervalMs,
       });
     }
 
@@ -3741,11 +3494,9 @@ function registerPlugin(api: OpenClawPluginApi) {
       "[Hindsight] Plugin loaded successfully (deferred heavy init to gateway start)",
     );
 
-    const position = pluginConfig.recallInjectionPosition ?? "user";
     const usesContextEngine =
       ownsTurnContextContributor &&
-      pluginConfig.turnContextMode !== "hook" &&
-      position === "user";
+      pluginConfig.recall.turnContextMode !== "hook";
     let unregisterContributor: (() => void) | undefined;
     let disposed = false;
     function registerContributor() {
@@ -3785,15 +3536,6 @@ function registerPlugin(api: OpenClawPluginApi) {
         unregisterContributor = undefined;
       };
     }
-    if (
-      ownsTurnContextContributor &&
-      pluginConfig.turnContextMode !== "hook" &&
-      position !== "user"
-    )
-      log.info(
-        `Context Engine contributor disabled for recallInjectionPosition=${position}; using before_prompt_build`,
-      );
-
     debug("[Hindsight] Registering service...");
     log.info("registering plugin service");
     api.registerService({
@@ -3815,26 +3557,14 @@ function registerPlugin(api: OpenClawPluginApi) {
           "[Hindsight] Service start called - beginning heavy initialization...",
         );
 
-        if (pluginConfig.bankMission) {
-          debug(
-            `[Hindsight] Custom bank mission configured: "${pluginConfig.bankMission.substring(0, 50)}..."`,
-          );
-        }
-
         // Log bank ID mode
-        if (pluginConfig.dynamicBankId) {
-          const prefixInfo = pluginConfig.bankIdPrefix
-            ? ` (prefix: ${pluginConfig.bankIdPrefix})`
-            : "";
+        if (pluginConfig.bank.dynamic) {
           debug(
-            `[Hindsight] ✓ Dynamic bank IDs enabled${prefixInfo} - each channel gets isolated memory`,
+            `[Hindsight] ✓ Dynamic bank IDs enabled - each channel gets isolated memory`,
           );
         } else {
-          const sourceInfo = getConfiguredBankId(pluginConfig)
-            ? "configured"
-            : "default";
           debug(
-            `[Hindsight] Dynamic bank IDs disabled - using ${sourceInfo} static bank: ${getStaticBankId(pluginConfig)}`,
+            `[Hindsight] Dynamic bank IDs disabled - using static bank: ${getStaticBankId(pluginConfig)}`,
           );
         }
 
@@ -3853,7 +3583,6 @@ function registerPlugin(api: OpenClawPluginApi) {
             log.error("initial initialization failed", error);
             client = null;
             isInitialized = false;
-            banksWithDefaultsApplied.clear();
             bankId = await initializeConnection(pluginConfig, options);
           }
           if (!wasInitialized)
@@ -3892,7 +3621,6 @@ function registerPlugin(api: OpenClawPluginApi) {
 
           client = null;
           asyncRetainOperationIdCapability = "unknown";
-          banksWithDefaultsApplied.clear();
           isInitialized = false;
 
           stopLogger();
@@ -4061,7 +3789,7 @@ function registerPlugin(api: OpenClawPluginApi) {
       // Optional perf instrumentation (#1406). Captured here at hook entry so
       // the early-return paths below don't influence the measurement of slow
       // recall calls — perf lines are only emitted on the recall path.
-      const perfHookStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
+      const perfHookStart = pluginConfig.logging.perfTiming ? Date.now() : 0;
       let finishStage: (terminal: {
         state: "completed" | "failed" | "cancelled" | "skipped";
         resultCount?: number;
@@ -4087,7 +3815,7 @@ function registerPlugin(api: OpenClawPluginApi) {
         const sessionKey = ctx?.sessionKey;
         if (shouldSkipSession(sessionKey, skipRecallPatterns)) {
           debug(
-            `[Hindsight] Skipping recall: scope.skipRecallSessions excludes session '${sessionKey ?? "<missing>"}'`,
+            `[Hindsight] Skipping recall: recall.skipSessions excludes session '${sessionKey ?? "<missing>"}'`,
           );
           return null;
         }
@@ -4164,10 +3892,10 @@ function registerPlugin(api: OpenClawPluginApi) {
             // Failed subscribers must not interrupt recall.
           }
         };
-        const decision = pluginConfig.decision;
+        const decision = pluginConfig.recall.decision;
         const effectiveMinChars = decision.enabled
           ? decision.minChars
-          : pluginConfig.minTriggerChars;
+          : pluginConfig.recall.minTriggerChars;
         if (extracted.length < effectiveMinChars) {
           emitHindsightMemoryEvent("recall", {
             state: "skipped",
@@ -4185,7 +3913,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           ? JSON.stringify([
               ctx.runId.trim(),
               bankId,
-              ...(pluginConfig.summary?.enabled
+              ...(pluginConfig.recall.summary.enabled
                 ? [
                     createHash("sha256").update(extracted).digest("hex"),
                     ...(request ? [] : [ctx.modelProviderId, ctx.modelId]),
@@ -4200,8 +3928,8 @@ function registerPlugin(api: OpenClawPluginApi) {
           );
           return contribution(cachedRunResult);
         }
-        const recallContextTurns = pluginConfig.recallContextTurns ?? 1;
-        const recallRoles = pluginConfig.recallRoles ?? ["user", "assistant"];
+        const recallContextTurns = pluginConfig.recall.contextTurns;
+        const recallRoles = pluginConfig.recall.roles;
         let conversation: OpenClawMessage[] | undefined;
         if (decision.enabled) {
           const decisions = api.runtime?.decisions;
@@ -4285,7 +4013,7 @@ function registerPlugin(api: OpenClawPluginApi) {
             if (belowThreshold) return null;
           } else {
             const fallbackAction =
-              extracted.length < pluginConfig.minTriggerChars
+              extracted.length < pluginConfig.recall.minTriggerChars
                 ? "skip"
                 : "recall";
             emitHindsightMemoryEvent("decision", {
@@ -4306,7 +4034,7 @@ function registerPlugin(api: OpenClawPluginApi) {
         debug(
           `[Hindsight] extractRecallQuery result length: ${extracted.length}`,
         );
-        const recallMaxQueryChars = pluginConfig.recallMaxQueryChars ?? 800;
+        const recallMaxQueryChars = pluginConfig.recall.maxQueryChars;
         const sessionMessages = event.messages;
         const messageCount = sessionMessages.length;
         debug(
@@ -4385,7 +4113,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           return null;
         }
 
-        // Get client configured for this context's bank (async to handle mission setup)
+        // Get client configured for this context's bank
         const pendingClient =
           clientGlobal.getClientForContext(resolvedCtxForRecall);
         const client = request
@@ -4429,16 +4157,15 @@ function registerPlugin(api: OpenClawPluginApi) {
           debug(`[Hindsight] Reusing in-flight recall for bank ${bankId}`);
           recallPromise = existing;
         } else {
-          const recallTimeoutMs =
-            pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS;
+          const recallTimeoutMs = pluginConfig.recall.timeoutMs;
           recallPromise = client.recall(
             {
               query: prompt,
-              maxTokens: pluginConfig.recallMaxTokens || 1024,
-              budget: pluginConfig.recallBudget,
-              types: pluginConfig.recallTypes,
-              preferObservations: pluginConfig.preferObservations,
-              minScores: pluginConfig.recallMinScores,
+              maxTokens: pluginConfig.recall.maxTokens || 1024,
+              budget: pluginConfig.recall.budget,
+              types: pluginConfig.recall.types,
+              preferObservations: pluginConfig.recall.preferObservations,
+              minScores: pluginConfig.recall.minScores,
             },
             recallTimeoutMs,
             signal,
@@ -4455,13 +4182,13 @@ function registerPlugin(api: OpenClawPluginApi) {
           }
         }
 
-        const recallStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
+        const recallStart = pluginConfig.logging.perfTiming ? Date.now() : 0;
         const response = await recallPromise;
         if (!isCurrentRecall()) {
           cancelStage();
           return null;
         }
-        const recallElapsedMs = pluginConfig.debugPerfTiming
+        const recallElapsedMs = pluginConfig.logging.perfTiming
           ? Date.now() - recallStart
           : 0;
 
@@ -4471,7 +4198,7 @@ function registerPlugin(api: OpenClawPluginApi) {
             setCappedMapValue(recallResultByRunId, runRecallCacheKey, null);
           }
           finishStage({ state: "completed", resultCount: 0 });
-          if (pluginConfig.debugPerfTiming) {
+          if (pluginConfig.logging.perfTiming) {
             log.info(
               formatHookPerf(
                 "before_prompt_build",
@@ -4492,8 +4219,8 @@ function registerPlugin(api: OpenClawPluginApi) {
           `[Hindsight] Raw recall response (${response.results.length} results before topK):\n${response.results.map((r: any, i: number) => `  [${i}] score=${r.score?.toFixed(3) ?? "n/a"} type=${r.type ?? "n/a"}: ${JSON.stringify(r.content ?? r.text ?? r).substring(0, 200)}`).join("\n")}`,
         );
 
-        const results = pluginConfig.recallTopK
-          ? response.results.slice(0, pluginConfig.recallTopK)
+        const results = pluginConfig.recall.topK
+          ? response.results.slice(0, pluginConfig.recall.topK)
           : response.results;
 
         finishStage({
@@ -4502,7 +4229,7 @@ function registerPlugin(api: OpenClawPluginApi) {
         });
         let memoriesFormatted: string | null;
         let hasSummary = false;
-        if (pluginConfig.summary?.enabled) {
+        if (pluginConfig.recall.summary.enabled) {
           stage = "summary";
           stageStarted = Date.now();
           stageFinished = false;
@@ -4524,7 +4251,7 @@ function registerPlugin(api: OpenClawPluginApi) {
                 return summarizeRecall({
                   api,
                   agentId,
-                  model: pluginConfig.summary?.model,
+                  model: pluginConfig.recall.summary.model,
                   currentRun: ctx,
                   latestUserMessage: extracted,
                   results,
@@ -4564,7 +4291,7 @@ function registerPlugin(api: OpenClawPluginApi) {
         }
 
         const preamble =
-          pluginConfig.recallPromptPreamble ??
+          pluginConfig.recall.preamble ??
           `${hasSummary ? SUMMARY_RECALL_PREAMBLE : RAW_RECALL_PREAMBLE} ${CORRECTION_GUIDANCE}`;
         const contextMessage = `<hindsight_memory_plugin>
 ${preamble}${hasSummary ? " " + SUMMARY_LOOKUP_GUIDANCE : ""}
@@ -4581,7 +4308,7 @@ ${memoriesFormatted}
         );
         log.trackRecall(bankId, results.length);
 
-        if (pluginConfig.debugPerfTiming) {
+        if (pluginConfig.logging.perfTiming) {
           log.info(
             formatHookPerf("before_prompt_build", Date.now() - perfHookStart, {
               recall_main: `${recallElapsedMs}ms`,
@@ -4609,7 +4336,7 @@ ${memoriesFormatted}
         }
         if (error instanceof DOMException && error.name === "TimeoutError") {
           log.warn(
-            `[Hindsight] Auto-recall timed out after ${pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS}ms, skipping memory injection`,
+            `[Hindsight] Auto-recall timed out after ${pluginConfig.recall.timeoutMs}ms, skipping memory injection`,
           );
         } else if (error instanceof Error && error.name === "AbortError") {
           // An AbortError now has two sources. The deadline is handled above as a
@@ -4623,7 +4350,7 @@ ${memoriesFormatted}
             );
           } else {
             log.warn(
-              `[Hindsight] Auto-recall aborted after ${pluginConfig.recallTimeoutMs ?? DEFAULT_RECALL_TIMEOUT_MS}ms, skipping memory injection`,
+              `[Hindsight] Auto-recall aborted after ${pluginConfig.recall.timeoutMs}ms, skipping memory injection`,
             );
           }
         } else {
@@ -4645,7 +4372,7 @@ ${memoriesFormatted}
           promptHash: hashTurnPrompt(event.currentUserMessage ?? event.prompt),
         });
         if (attempted) return;
-        if (pluginConfig.turnContextMode === "context-engine") {
+        if (pluginConfig.recall.turnContextMode === "context-engine") {
           api.logger?.debug?.(
             "Context Engine did not attempt recall; skipping before_prompt_build",
           );
@@ -4655,9 +4382,6 @@ ${memoriesFormatted}
       const prepared = await prepareHindsightTurnContext(event, ctx);
       const contextMessage = prepared?.ephemeralContext;
       if (!contextMessage) return;
-      if (position === "append") return { appendSystemContext: contextMessage };
-      if (position === "prepend")
-        return { prependSystemContext: contextMessage };
       return { prependContext: contextMessage };
     });
 
@@ -4691,7 +4415,7 @@ ${memoriesFormatted}
       if (!retainLifecycleIsCurrent()) return;
       // Optional perf instrumentation (#1406). Only emitted when an actual
       // retain RPC fires; the many early-return skip paths are not measured.
-      const perfHookStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
+      const perfHookStart = pluginConfig.logging.perfTiming ? Date.now() : 0;
       try {
         // Avoid cross-session contamination: only use context carried by this event.
         const eventSessionKey =
@@ -4713,7 +4437,7 @@ ${memoriesFormatted}
         const agentEndSessionKey = effectiveCtx?.sessionKey;
         if (shouldSkipSession(agentEndSessionKey, skipRetainPatterns)) {
           debug(
-            `[Hindsight] Skipping retain: scope.skipRetainSessions excludes session '${agentEndSessionKey ?? "<missing>"}'`,
+            `[Hindsight] Skipping retain: retain.skipSessions excludes session '${agentEndSessionKey ?? "<missing>"}'`,
           );
           return;
         }
@@ -4768,7 +4492,7 @@ ${memoriesFormatted}
           return;
         }
 
-        const retainEveryN = pluginConfig.retainEveryNTurns ?? 1;
+        const retainEveryN = pluginConfig.retain.everyNTurns;
         const sessionKey = effectiveCtx?.sessionKey ?? "session";
         const sessionId =
           effectiveCtx?.sessionId ??
@@ -4866,7 +4590,7 @@ ${memoriesFormatted}
               );
               return;
             }
-            const overlapTurns = pluginConfig.retainOverlapTurns ?? 0;
+            const overlapTurns = pluginConfig.retain.overlapTurns;
             const windowTurns = unretainedTurns + overlapTurns;
             messagesToRetain = sliceLastTurnsByUserBoundary(
               allMessages,
@@ -4889,7 +4613,7 @@ ${memoriesFormatted}
             // Sliding window in turns: N turns + configured overlap turns.
             // We slice by actual turn boundaries (user-role messages), so this
             // remains stable even when system/tool messages are present.
-            const overlapTurns = pluginConfig.retainOverlapTurns ?? 0;
+            const overlapTurns = pluginConfig.retain.overlapTurns;
             const windowTurns = retainEveryN + overlapTurns;
             messagesToRetain = sliceLastTurnsByUserBoundary(
               allMessages,
@@ -4957,8 +4681,8 @@ ${memoriesFormatted}
           {
             retentionScope: retainFullWindow ? "window" : "turn",
             windowTurns: retainFullWindow
-              ? (pluginConfig.retainEveryNTurns ?? 1) +
-                (pluginConfig.retainOverlapTurns ?? 0)
+              ? pluginConfig.retain.everyNTurns +
+                pluginConfig.retain.overlapTurns
               : undefined,
             tags: inlineRetainTags,
             appendSupported: supportsUpdateModeAppend,
@@ -4986,7 +4710,7 @@ ${memoriesFormatted}
             retainSignal,
           );
         }
-        if (pluginConfig.debugPerfTiming) {
+        if (pluginConfig.logging.perfTiming) {
           log.info(
             formatHookPerf(hookName, Date.now() - perfHookStart, {
               outcome: "persisted",
@@ -5025,7 +4749,7 @@ ${memoriesFormatted}
         // here. Execution creates a separate client after checking authority.
         const catalogTools = createKnowledgeTools({
           apiUrl: "",
-          bankId: getDefaultBankId(pluginConfig),
+          bankId: DEFAULT_BANK_NAME,
         }).map(({ name, label, description, parameters }) => ({
           name,
           label,
@@ -5072,21 +4796,14 @@ ${memoriesFormatted}
                 };
               }
               const options = buildClientOptions(detectExternalApi(config));
-              const { invocationClient, rawToolsByName } =
-                createInvocationKnowledgeTools({
-                  apiUrl: options.baseUrl,
-                  apiToken: options.apiKey,
-                  bankId: resolution.bankId,
-                  userAgent: USER_AGENT,
-                  guard,
-                });
-
-              await ensureBankDefaultsApplied(resolution.bankId, config, {
-                assertAuthorityCurrent: guard.assertAuthority,
-                rethrowAuthorityError: guard.rethrowAuthorityError,
-                clientOverride: invocationClient,
+              const rawToolsByName = createInvocationKnowledgeTools({
+                apiUrl: options.baseUrl,
+                apiToken: options.apiKey,
+                bankId: resolution.bankId,
+                userAgent: USER_AGENT,
+                guard,
               });
-              guard.rethrowAuthorityError();
+
               guard.assertAuthority();
               let result: InvocationKnowledgeToolResult;
               try {
@@ -5302,7 +5019,7 @@ export function buildRetainRequest(
   const documentBase = getSessionDocumentBase(resolvedCtx);
   const documentKind = retentionScope === "window" ? "window" : "turn";
   const useSessionScopedDoc = options?.appendSupported === true;
-  const rotation = pluginConfig.retainDocumentRotation;
+  const rotation = pluginConfig.retain?.documentRotation;
   let documentId = documentBase;
   if (!useSessionScopedDoc) {
     // The boot token prevents replace-mode writes from overwriting documents
@@ -5318,7 +5035,7 @@ export function buildRetainRequest(
   const channelType = effectiveCtx?.messageProvider;
   const threadId = extractThreadId(channelId);
   const mergedTags = normalizeRetainTags([
-    ...(pluginConfig.retainTags ?? []),
+    ...(pluginConfig.retain?.tags ?? []),
     ...(options?.tags ?? []),
   ]);
 
@@ -5326,14 +5043,14 @@ export function buildRetainRequest(
     content: transcript,
     documentId: documentId,
     context:
-      typeof pluginConfig.retainContext === "string" &&
-      pluginConfig.retainContext.trim().length > 0
-        ? pluginConfig.retainContext.trim()
+      typeof pluginConfig.retain?.context === "string" &&
+      pluginConfig.retain?.context.trim().length > 0
+        ? pluginConfig.retain?.context.trim()
         : DEFAULT_RETAIN_CONTEXT,
     metadata: {
       retained_at: new Date(now).toISOString(),
       message_count: String(messageCount),
-      source: pluginConfig.retainSource || "openclaw",
+      source: pluginConfig.retain?.source || "openclaw",
       retention_scope: retentionScope,
       turn_index: String(turnIndex),
       session_key: resolvedCtx?.sessionKey,
@@ -5391,11 +5108,7 @@ export function prepareRetentionTranscript(
     return null;
   }
 
-  const format = pluginConfig.retainFormat ?? "json";
-  const includeToolCalls =
-    format === "json" && pluginConfig.retainToolCalls !== false;
-
-  if (includeToolCalls) {
+  if (pluginConfig.retain?.toolCalls !== false) {
     const structured = buildAnthropicStructuredMessages(
       targetMessages,
       pluginConfig,
@@ -5408,7 +5121,7 @@ export function prepareRetentionTranscript(
 
   // Role filtering (text-only path)
   const allowedRoles = new Set(
-    pluginConfig.retainRoles || ["user", "assistant"],
+    pluginConfig.retain?.roles || ["user", "assistant"],
   );
   const filteredMessages = targetMessages.filter((m: any) =>
     allowedRoles.has(m.role),
@@ -5461,24 +5174,10 @@ export function prepareRetentionTranscript(
 
   if (normalized.length === 0) return null;
 
-  let transcript: string;
-  let messageCount: number;
-  if (format === "text") {
-    transcript = normalized
-      .map(
-        ({ role, content, sender }) =>
-          `[role: ${role}]\n${sender ? `[sender: ${JSON.stringify(sender)}]\n` : ""}${content}\n[${role}:end]`,
-      )
-      .join("\n\n");
-    messageCount = normalized.length;
-  } else {
-    transcript = JSON.stringify(normalized);
-    messageCount = normalized.length;
-  }
-
-  if (!transcript.trim() || transcript.length < 10) return null;
-
-  return { transcript, messageCount };
+  return {
+    transcript: JSON.stringify(normalized),
+    messageCount: normalized.length,
+  };
 }
 
 // MCP tool name suffixes that are operational (recall/retain/search/CRUD) and
@@ -5510,7 +5209,7 @@ function buildAnthropicStructuredMessages(
   sender?: RetainedSender;
 }> {
   const allowedRoles = new Set(
-    pluginConfig.retainRoles || ["user", "assistant"],
+    pluginConfig.retain?.roles || ["user", "assistant"],
   );
   const out: Array<{
     role: string;

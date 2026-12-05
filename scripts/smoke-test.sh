@@ -126,7 +126,7 @@ main() {
     node --input-type=module -e 'await import("@vectorize-io/hindsight-agent-sdk"); await import("@vectorize-io/hindsight-client")'
   )
 
-  openclaw config set plugins.entries.hindsight-memory.config.hindsightApiUrl "$TEST_API_URL"
+  openclaw config set plugins.entries.hindsight-memory.config.baseUrl "$TEST_API_URL"
   openclaw config set plugins.entries.hindsight-memory.hooks.allowConversationAccess true
   openclaw config validate
   local doctor_out doctor_rc=0

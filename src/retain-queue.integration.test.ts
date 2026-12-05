@@ -28,7 +28,7 @@ afterEach(() => {
 function makeApi(
   queuePath: string,
   flushIntervalMs: number,
-  extraConfig: Record<string, unknown> = {},
+  extraConfig: import("./types.js").PluginConfig = {},
 ): {
   api: OpenClawPluginApi;
   service: () => OpenClawPluginService;
@@ -41,14 +41,19 @@ function makeApi(
   const api: OpenClawPluginApi = {
     config: {},
     pluginConfig: {
-      hindsightApiUrl: "https://hindsight.test",
-      retainQueuePath: queuePath,
-      retainQueueFlushIntervalMs: flushIntervalMs,
-      dynamicBankId: false,
-      bankId: "integration-bank",
-      scope: { skipRecallSessions: ["**"] },
-      logLevel: "off",
+      baseUrl: "https://hindsight.test",
+      logging: { level: "off" },
       ...extraConfig,
+      retain: {
+        ...extraConfig.retain,
+        queue: {
+          path: queuePath,
+          flushIntervalMs,
+          ...extraConfig.retain?.queue,
+        },
+      },
+      bank: { dynamic: false, id: "integration-bank", ...extraConfig.bank },
+      recall: { skipSessions: ["**"], ...extraConfig.recall },
     },
     registerService(config) {
       registeredService = config;
@@ -365,7 +370,7 @@ describe("retain document rotation", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const server = installFakeServer("supported");
     const harness = makeApi(makeQueuePath(), 1_000, {
-      retainDocumentRotation: "weekly",
+      retain: { documentRotation: "weekly" },
     });
     harness.api.config.agents = { defaults: { userTimezone: "Asia/Taipei" } };
     const service = harness.service();
@@ -472,8 +477,7 @@ describe("session_end flushes the un-retained tail (#4341)", () => {
     // retainEveryNTurns: 3 — two turns sit below the cadence boundary, so nothing
     // has been retained when the session ends.
     const api = makeApi(queuePath, 1_000, {
-      retainEveryNTurns: 3,
-      retainOverlapTurns: 1,
+      retain: { everyNTurns: 3, overlapTurns: 1 },
     });
     const service = api.service();
     await service.start();
@@ -573,8 +577,7 @@ describe("session_end flushes the un-retained tail (#4341)", () => {
     const server = installFakeServer("supported");
 
     const api = makeApi(queuePath, 1_000, {
-      retainEveryNTurns: 3,
-      retainOverlapTurns: 1,
+      retain: { everyNTurns: 3, overlapTurns: 1 },
     });
     const service = api.service();
     await service.start();
@@ -645,10 +648,12 @@ describe("agentBankMap routes retains to the mapped bank", () => {
     const queuePath = makeQueuePath();
     const server = installFakeServer("supported");
     const api = makeApi(queuePath, 1_000, {
-      dynamicBankId: true,
-      bankId: undefined,
-      dynamicBankGranularity: ["agent", "channel", "user"],
-      agentBankMap: { inbound: "ps-technology", outbound: "ps-technology" },
+      bank: {
+        dynamic: true,
+        id: undefined,
+        granularity: ["agent", "channel", "user"],
+        agentMap: { inbound: "ps-technology", outbound: "ps-technology" },
+      },
     });
     const service = api.service();
     await service.start();
@@ -683,7 +688,7 @@ describe("agentBankMap routes retains to the mapped bank", () => {
     // The harness config is dynamicBankId:false — without the map every agent
     // would share `integration-bank`.
     const api = makeApi(queuePath, 1_000, {
-      agentBankMap: { limpieza: "ps-limpieza" },
+      bank: { agentMap: { limpieza: "ps-limpieza" } },
     });
     const service = api.service();
     await service.start();

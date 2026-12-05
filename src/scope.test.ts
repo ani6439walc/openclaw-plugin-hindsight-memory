@@ -104,17 +104,23 @@ afterEach(async () => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function register(config: Record<string, unknown> = {}) {
+function register(config: import("./types.js").PluginConfig = {}) {
   const api: Partial<OpenClawPluginApi> = {
     config: {},
     pluginConfig: {
-      hindsightApiUrl: "https://hindsight.test",
-      agentBankMap: { librarian: "librarian" },
-      dynamicBankGranularity: ["agent"],
-      retainQueuePath: queuePath,
-      recallTimeoutMs: 1000,
-      logLevel: "off",
+      baseUrl: "https://hindsight.test",
+      logging: { level: "off" },
       ...config,
+      bank: {
+        agentMap: { librarian: "librarian" },
+        granularity: ["agent"],
+        ...config.bank,
+      },
+      retain: {
+        ...config.retain,
+        queue: { path: queuePath, ...config.retain?.queue },
+      },
+      recall: { timeoutMs: 1000, ...config.recall },
     },
     registerService(registered) {
       const serviceContext = {
@@ -155,15 +161,18 @@ function queued() {
 it("can register again after invalid scope is corrected", () => {
   const api = {
     config: {},
-    pluginConfig: { scope: { skipRetainSessions: "**" } },
+    pluginConfig: { retain: { skipSessions: "**" } },
     registerService: vi.fn(),
     on: vi.fn(),
     logger: { info() {}, warn() {}, error() {} },
   } as unknown as OpenClawPluginApi;
-  expect(() => module.default.register(api)).toThrow(/scope/);
+  expect(() => module.default.register(api)).toThrow(/skipSessions/);
   expect(api.on).not.toHaveBeenCalled();
   expect(api.registerService).not.toHaveBeenCalled();
-  api.pluginConfig = { scope: { skipRetainSessions: ["**"] }, logLevel: "off" };
+  api.pluginConfig = {
+    retain: { skipSessions: ["**"] },
+    logging: { level: "off" },
+  };
   module.default.register(api);
   expect(api.on).toHaveBeenCalled();
   expect(api.registerService).toHaveBeenCalledTimes(1);
@@ -212,10 +221,8 @@ describe.each(["cron", "subagent", "heartbeat"] as const)(
       async (skipRecall, skipRetain) => {
         const pattern = `agent:*:${type}:**`;
         register({
-          scope: {
-            skipRecallSessions: skipRecall ? [pattern] : [],
-            skipRetainSessions: skipRetain ? [pattern] : [],
-          },
+          recall: { skipSessions: skipRecall ? [pattern] : [] },
+          retain: { skipSessions: skipRetain ? [pattern] : [] },
         });
         const ctx = context(type);
         await dispatch(
@@ -245,7 +252,7 @@ describe.each(["cron", "subagent", "heartbeat"] as const)(
     });
 
     it("flushes a short operational session through session_end", async () => {
-      register({ retainEveryNTurns: 20 });
+      register({ retain: { everyNTurns: 20 } });
       await retain({ success: true, messages: messages(type) }, context(type));
       expect(queued()).toHaveLength(0);
       await end(
@@ -267,8 +274,7 @@ describe.each(["cron", "subagent", "heartbeat"] as const)(
 
     it("does not read or flush an excluded session_end transcript", async () => {
       register({
-        retainEveryNTurns: 20,
-        scope: { skipRetainSessions: [`agent:*:${type}:**`] },
+        retain: { everyNTurns: 20, skipSessions: [`agent:*:${type}:**`] },
       });
       await retain({ success: true, messages: messages(type) }, context(type));
       const readTail = vi.fn(async () => ({
@@ -288,10 +294,10 @@ describe.each(["cron", "subagent", "heartbeat"] as const)(
   },
 );
 
-it.each([undefined, {}, { skipRecallSessions: [], skipRetainSessions: [] }])(
+it.each([{}, { recall: { skipSessions: [] }, retain: { skipSessions: [] } }])(
   "does not exclude an ordinary session with empty scope %j",
-  async (scope) => {
-    register({ scope });
+  async (config) => {
+    register(config);
     await run("cron", ordinaryContext);
     expect(Client.prototype.recall).toHaveBeenCalledTimes(1);
     expect(queued()).toHaveLength(1);
@@ -313,7 +319,8 @@ it.each(["**", "agent:*:discord:**"])(
   "does not bypass configured pattern %s when sessionKey is missing",
   async (pattern) => {
     register({
-      scope: { skipRecallSessions: [pattern], skipRetainSessions: [pattern] },
+      recall: { skipSessions: [pattern] },
+      retain: { skipSessions: [pattern] },
     });
     await run("cron", { ...ordinaryContext, sessionKey: undefined });
     expect(Client.prototype.recall).not.toHaveBeenCalled();
@@ -327,7 +334,8 @@ it.each([
   ["**", 0],
 ])("matches colon boundaries in %s", async (pattern, allowedCount) => {
   register({
-    scope: { skipRecallSessions: [pattern], skipRetainSessions: [pattern] },
+    recall: { skipSessions: [pattern] },
+    retain: { skipSessions: [pattern] },
   });
   await run("cron");
   expect(Client.prototype.recall).toHaveBeenCalledTimes(allowedCount);
@@ -335,7 +343,7 @@ it.each([
 });
 
 it("omits the entire internal turn from multi-turn recall context", async () => {
-  register({ recallContextTurns: 5 });
+  register({ recall: { contextTurns: 5 } });
   await recall(
     {
       prompt: task,
@@ -364,7 +372,7 @@ it("omits the entire internal turn from multi-turn recall context", async () => 
 });
 
 it("omits the entire internal turn from a retained conversation window", async () => {
-  register({ retainEveryNTurns: 2 });
+  register({ retain: { everyNTurns: 2 } });
   await retain(
     { success: true, messages: messages("subagent") },
     ordinaryContext,
@@ -395,7 +403,8 @@ it("omits the entire internal turn from a retained conversation window", async (
 
 it("keeps explicit tools usable when both automatic actions are globally skipped", async () => {
   register({
-    scope: { skipRecallSessions: ["**"], skipRetainSessions: ["**"] },
+    recall: { skipSessions: ["**"] },
+    retain: { skipSessions: ["**"] },
   });
   await run("cron", ordinaryContext);
   expect(Client.prototype.recall).not.toHaveBeenCalled();

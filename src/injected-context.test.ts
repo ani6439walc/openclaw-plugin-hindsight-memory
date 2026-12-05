@@ -107,9 +107,11 @@ describe("plugin context sanitization", () => {
       ];
       const original = structuredClone(messages);
       const result = prepareRetentionTranscript(messages, {
-        retainEveryNTurns: 1,
-        retainToolCalls,
-        retainRoles: ["user", "assistant"],
+        retain: {
+          everyNTurns: 1,
+          toolCalls: retainToolCalls,
+          roles: ["user", "assistant"],
+        },
       });
 
       expect(result).not.toBeNull();
@@ -137,7 +139,7 @@ describe("plugin context sanitization", () => {
       expect(
         prepareRetentionTranscript(
           [{ role: "user", content: injectedContext }],
-          { retainEveryNTurns: 1, retainToolCalls },
+          { retain: { everyNTurns: 1, toolCalls: retainToolCalls } },
         ),
       ).toBeNull();
     },
@@ -171,7 +173,7 @@ describe("plugin context sanitization", () => {
       ];
       const original = structuredClone(messages);
       const result = prepareRetentionTranscript(messages, {
-        retainToolCalls: true,
+        retain: { toolCalls: true },
       });
 
       expect(JSON.parse(result!.transcript)[1].content).toEqual([
@@ -228,7 +230,7 @@ describe("Context Engine turn boundaries", () => {
         expect(isUserTurnInitiator(mixed)).toBe(true);
         expect(isInternalOrOperationalTurnMessage(mixed)).toBe(false);
         expect(
-          prepareRetentionTranscript([mixed], { retainToolCalls: false })
+          prepareRetentionTranscript([mixed], { retain: { toolCalls: false } })
             ?.transcript,
         ).toContain("What about it?");
         expect(
@@ -248,7 +250,7 @@ describe("Context Engine turn boundaries", () => {
           const withCarriers = messages.flatMap((msg) =>
             msg.role === "user" ? [carrier, msg] : [msg, carrier],
           );
-          const config = { retainEveryNTurns: n, retainToolCalls: false };
+          const config = { retain: { everyNTurns: n, toolCalls: false } };
           const expected = prepareRetentionTranscript(
             sliceLastTurnsByUserBoundary(messages, n),
             config,

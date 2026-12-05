@@ -1,10 +1,10 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-export type BackfillSecretField = "hindsightApiToken";
+export type BackfillSecretField = "apiKey";
 
 export const BACKFILL_SECRET_FIELDS: readonly BackfillSecretField[] = [
-  "hindsightApiToken",
+  "apiKey",
 ];
 
 const MAX_DOTENV_FILE_BYTES = 1024 * 1024;
@@ -43,7 +43,7 @@ export type OfflineSecretResolution =
 export function isBackfillSecretField(
   value: unknown,
 ): value is BackfillSecretField {
-  return value === "hindsightApiToken";
+  return value === "apiKey";
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
