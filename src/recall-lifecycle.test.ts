@@ -248,6 +248,77 @@ describe("automatic recall service lifecycle", () => {
       expect(registry.list()).toEqual([]);
       expect((await run())?.prependContext).toContain("A fixture observation");
     });
+    function registerScoped(
+      registrationMode: OpenClawPluginApi["registrationMode"] | undefined,
+      entry = plugin,
+    ) {
+      const disposals: Array<() => void> = [];
+      const registerTool = vi.fn();
+      entry.register!({
+        ...api,
+        registrationMode,
+        pluginConfig: {
+          ...api.pluginConfig,
+          bankId: registrationMode,
+          turnContextMode: "auto",
+        },
+        lifecycle: { onDispose: (callback) => disposals.push(callback) },
+        registerService: vi.fn(),
+        on: vi.fn(),
+        registerTool,
+      } as OpenClawPluginApi);
+      return {
+        dispose: () => disposals.forEach((dispose) => dispose()),
+        registerTool,
+      };
+    }
+    it.each(["full", undefined] as const)(
+      "registers the contributor before service start with registrationMode %s",
+      async (mode) => {
+        await service.stop();
+        const owner = registerScoped(mode);
+        expect(registry.list()).toMatchObject([{ id: "hindsight-memory" }]);
+        owner.dispose();
+        expect(registry.list()).toEqual([]);
+      },
+    );
+    it.each([
+      "tool-discovery",
+      "discovery",
+      "cli-metadata",
+      "setup-only",
+      "setup-runtime",
+      "memory-backend",
+    ] as const)(
+      "preserves the full registration across %s registration and disposal",
+      (mode) => {
+        const owner = registerScoped("full");
+        const [active] = registry.list();
+        expect(active?.id).toBe("hindsight-memory");
+        const client = (global as any).__hindsightClient;
+        try {
+          const scoped = registerScoped(mode);
+          if (mode === "tool-discovery")
+            expect(scoped.registerTool).toHaveBeenCalled();
+          expect(registry.list()[0]).toBe(active);
+          scoped.dispose();
+          expect(registry.list()[0]).toBe(active);
+          expect(client.getPluginConfig().bankId).toBe("full");
+        } finally {
+          owner.dispose();
+        }
+      },
+    );
+    it("preserves the service client when tool discovery loads a separate module instance", async () => {
+      const activeClient = (global as any).__hindsightClient;
+      vi.resetModules();
+      const scoped = registerScoped(
+        "tool-discovery",
+        (await import("./index.js")).default,
+      );
+      expect((global as any).__hindsightClient).toBe(activeClient);
+      scoped.dispose();
+    });
     it.each(["auto", "context-engine"] as const)(
       "registers and cleans up on stop, restart and disposal in %s",
       async (mode) => {
