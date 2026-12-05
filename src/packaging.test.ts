@@ -26,7 +26,7 @@ function strippedFields(): Set<string> {
 // resolved on the user's machine. Shipping devDependencies broke every install
 // on npm 10 once vitest 5 was published ("Cannot read properties of null
 // (reading 'edgesOut')"). These assertions are the cheap guard; the real
-// end-to-end proof is the `smoke-openclaw-install` CI job.
+// install check lives in scripts/smoke-test.sh.
 describe("published manifest", () => {
   it("wires the prepack/postpack pair that strips dev-only fields", () => {
     expect(manifest.scripts.prepack).toBe(
@@ -52,14 +52,11 @@ describe("published manifest", () => {
   });
 
   it("keeps the runtime dependencies the plugin needs at runtime", () => {
-    // The counterpart risk: stripping too much. These four are imported by
-    // dist/ and must survive into the published manifest.
+    // The built plugin imports both SDKs at runtime.
     const stripped = strippedFields();
     expect(stripped.has("dependencies")).toBe(false);
     expect(Object.keys(manifest.dependencies).sort()).toEqual([
-      "@clack/prompts",
       "@vectorize-io/hindsight-agent-sdk",
-      "@vectorize-io/hindsight-all",
       "@vectorize-io/hindsight-client",
     ]);
   });

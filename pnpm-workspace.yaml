@@ -11,6 +11,5 @@ packageExtensions:
 minimumReleaseAgeExclude:
   - openclaw@2026.11.6 || 2026.11.10 || 2026.11.12 || 2026.11.13 || 2026.12.1
   - "@openclaw/ai@2026.11.6 || 2026.11.10 || 2026.11.12 || 2026.11.13 || 2026.12.1"
-  - "@vectorize-io/hindsight-all@1.2.1"
   - "@vectorize-io/hindsight-client@1.2.1"
   - prettier@3.10.1

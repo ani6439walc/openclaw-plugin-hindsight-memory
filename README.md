@@ -7,7 +7,7 @@ Biomimetic long-term memory for [OpenClaw](https://openclaw.ai) using [Hindsight
 This repository contains only the OpenClaw integration from Vectorize's Hindsight
 monorepo, with automatic recall progress events for
 [discord-activity](https://github.com/ani6439walc/openclaw-plugin-discord-activity).
-The Hindsight engine and SDK dependencies remain upstream packages. See
+This fork connects to a separately operated Hindsight HTTP server, either self-hosted or managed. The engine and SDK dependencies remain upstream packages. See
 [UPSTREAM.md](UPSTREAM.md) for the exact source revision and update procedure.
 Original code is copyright Vectorize AI, Inc., licensed under [MIT](LICENSE).
 
@@ -17,7 +17,7 @@ alongside it. This README does not assume the fork is published to npm.
 
 ## Quick Start
 
-Requires OpenClaw `2026.10.4`, Node.js `>=24.16.0 <25 || >=26.1.0`,
+Requires OpenClaw `2026.12.1`, Node.js `>=24.16.0 <25 || >=26.1.0`,
 and `pnpm@12.8.1` (matching `package.json`).
 
 Build and check the package:
@@ -37,16 +37,15 @@ OpenClaw configuration first, then install the archive produced above (adjust th
 version after updates):
 
 ```bash
-openclaw plugins install npm-pack:/tmp/hindsight-memory-2026.10.4.tgz --force
+openclaw plugins install npm-pack:/tmp/hindsight-memory-2026.12.1.tgz --force
 
-# Optional: configure a new installation using this checkout's setup wizard.
-node dist/setup.js
+# Use your server's base URL, or set HINDSIGHT_API_URL in the Gateway environment.
+openclaw config set plugins.entries.hindsight-memory.config.hindsightApiUrl https://hindsight.example.com
 
 openclaw plugins inspect hindsight-memory --runtime --json
 ```
 
-`--force` replaces an existing installation of the same plugin. Existing
-installations do not need to rerun the setup wizard. Verify
+`--force` replaces an existing installation of the same plugin. Verify
 `plugins.entries.hindsight-memory.config` and the hook permissions below before
 using the plugin. The `npm-pack:` install path exercises OpenClaw's managed
 runtime dependency installation, as recommended by the
@@ -64,14 +63,6 @@ Recall progress uses the `plugin:hindsight-memory` agent event stream through
 discord-activity version can display the recall status, elapsed time, and result
 count. Events do not include the query or recalled memory content; a reporting
 failure must not prevent recall.
-
-`node dist/setup.js` walks you through picking one of three modes:
-
-- **Cloud** — managed Hindsight. Paste your cloud API token, done.
-- **External API** — your own running Hindsight deployment. Prompts for the URL and optional token.
-- **Embedded daemon** — spawns a local `hindsight-embed` daemon on this machine. Prompts for the LLM provider (OpenAI / Anthropic / Gemini / Groq / Claude Code / Codex / Ollama) and its API key.
-
-The interactive wizard stores credentials **inline** in `openclaw.json` for simplicity — the value is masked as you paste it. For CI / production you can store credentials as a `SecretRef` (resolved from an env var, file, or exec source at startup) by using the non-interactive flags with `--token-env` / `--api-key-env`, or by switching an existing field afterwards with `openclaw config set ... --ref-source env --ref-id …`.
 
 The plugin ID is `hindsight-memory`; migrate the previous entry, allow/deny references,
 and memory slot from `hindsight` when upgrading. The npm package and CLI
@@ -132,47 +123,23 @@ Filtered sessions, missing authorized identity, empty or metadata-only requests,
 and operational noise emit no events. Correlate events by `recallId` and discard
 stale run or session events. A `completed` recall event confirms retrieval.
 
-### Manual configuration (without the wizard)
+### Remote server configuration
 
-The wizard is a convenience wrapper — all of the same fields can be set directly with `openclaw config set`:
+Set `plugins.entries.hindsight-memory.config.hindsightApiUrl` to your server's HTTP(S)
+base URL. A blank or unset value uses `HINDSIGHT_API_URL` from the process environment.
+Service startup and knowledge tool execution require a URL. The server manages its own
+model credentials. If it requires authentication, configure the token as a SecretRef:
 
 ```bash
-# Embedded daemon with OpenAI
-openclaw config set plugins.entries.hindsight-memory.config.llmProvider openai
-openclaw config set plugins.entries.hindsight-memory.config.llmApiKey \
-    --ref-source env --ref-provider default --ref-id OPENAI_API_KEY
-
-# Or: Claude Code (no API key needed)
-openclaw config set plugins.entries.hindsight-memory.config.llmProvider claude-code
-
-# Or: point at an external Hindsight API
-openclaw config set plugins.entries.hindsight-memory.config.hindsightApiUrl https://mcp.hindsight.example.com
 openclaw config set plugins.entries.hindsight-memory.config.hindsightApiToken \
     --ref-source env --ref-id HINDSIGHT_API_TOKEN
+openclaw config validate
 ```
 
-## Migrating from 0.5.x
-
-0.6.0 removes all process-environment reads from the plugin. Configuration that
-previously came from shell env vars must now go through OpenClaw's plugin config
-(with SecretRef for credentials). Concrete mappings:
-
-| Old (0.5.x)                              | New (0.6.0)                                                                                                                                                                                            |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `OPENAI_API_KEY=…` (auto-detected)       | `openclaw config set plugins.entries.hindsight-memory.config.llmProvider openai` <br> `openclaw config set plugins.entries.hindsight-memory.config.llmApiKey --ref-source env --ref-id OPENAI_API_KEY` |
-| `HINDSIGHT_API_LLM_PROVIDER=…`           | `openclaw config set plugins.entries.hindsight-memory.config.llmProvider …`                                                                                                                            |
-| `HINDSIGHT_API_LLM_MODEL=…`              | `openclaw config set plugins.entries.hindsight-memory.config.llmModel …`                                                                                                                               |
-| `HINDSIGHT_API_LLM_API_KEY=…`            | `openclaw config set plugins.entries.hindsight-memory.config.llmApiKey --ref-source env --ref-id …`                                                                                                    |
-| `HINDSIGHT_API_LLM_BASE_URL=…`           | `openclaw config set plugins.entries.hindsight-memory.config.llmBaseUrl …`                                                                                                                             |
-| `HINDSIGHT_EMBED_API_URL=…`              | `openclaw config set plugins.entries.hindsight-memory.config.hindsightApiUrl …`                                                                                                                        |
-| `HINDSIGHT_EMBED_API_TOKEN=…`            | `openclaw config set plugins.entries.hindsight-memory.config.hindsightApiToken --ref-source env --ref-id …`                                                                                            |
-| `HINDSIGHT_BANK_ID=…`                    | `openclaw config set plugins.entries.hindsight-memory.config.bankId …`                                                                                                                                 |
-| `llmApiKeyEnv: "MY_KEY"` (plugin config) | `llmApiKey` configured as a SecretRef with `--ref-id MY_KEY`                                                                                                                                           |
-
-If your shell already exports `OPENAI_API_KEY`, the SecretRef config above resolves
-to the same value at startup — no need to change your shell setup, just point the
-plugin at the variable explicitly. Run `openclaw config validate` after migrating
-to confirm the new shape parses cleanly.
+When upgrading from a plugin-managed server, migrate any memory banks you need to the
+remote deployment and remove the old server and model settings from the plugin entry
+before validation. Existing remote deployments keep their URL, token, and bank settings.
+If migrating a legacy `HINDSIGHT_BANK_ID`, set `plugins.entries.hindsight-memory.config.bankId`.
 
 ## Features
 
@@ -187,10 +154,6 @@ Optional settings in `~/.openclaw/openclaw.json` under `plugins.entries.hindsigh
 
 | Option                     | Default                        | Description                                                                                                                                                                                                                                                                                                      |
 | -------------------------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apiPort`                  | `9077`                         | Port for the local Hindsight daemon                                                                                                                                                                                                                                                                              |
-| `embedPort`                | `0`                            | Port for `hindsight-embed` server (`0` = auto-assign)                                                                                                                                                                                                                                                            |
-| `embedVersion`             | `"latest"`                     | hindsight-embed version                                                                                                                                                                                                                                                                                          |
-| `embedPackagePath`         | —                              | Local path to `hindsight-embed` package for development                                                                                                                                                                                                                                                          |
 | `bankMission`              | —                              | Mission stamped onto the bank's `reflect_mission` column on first use. **Only affects the `reflect` operation** — does not steer retain or recall. Leave unset (or empty) to manage missions out-of-band via `PATCH /banks/{id}`.                                                                                |
 | `retainMission`            | —                              | Mission stamped onto the bank's `retain_mission` column on first use. Steers what gets extracted as facts during retain. Leave unset to use built-in extraction rules.                                                                                                                                           |
 | `observationsMission`      | —                              | Mission stamped onto the bank's `observations_mission` column on first use. Controls what gets synthesised into observations during consolidation.                                                                                                                                                               |
@@ -201,10 +164,6 @@ Optional settings in `~/.openclaw/openclaw.json` under `plugins.entries.hindsigh
 | `dispositionLiteralism`    | —                              | Reflect literalism trait (`1`–`5`) stamped on first bank use.                                                                                                                                                                                                                                                    |
 | `dispositionEmpathy`       | —                              | Reflect empathy trait (`1`–`5`) stamped on first bank use.                                                                                                                                                                                                                                                       |
 | `entityLabels`             | —                              | Controlled vocabulary for entity labels. Either a list of attribute defs (see example below) or a `{ "attributes": [...] }` object — other shapes are ignored. Passed through to `PATCH /banks/{id}/config` as `entity_labels` on first bank use.                                                                |
-| `llmProvider`              | —                              | LLM provider for memory extraction (`openai`, `anthropic`, `gemini`, `groq`, `ollama`, `openai-codex`, `claude-code`). Required unless `hindsightApiUrl` is set.                                                                                                                                                 |
-| `llmModel`                 | provider default               | LLM model used with `llmProvider`                                                                                                                                                                                                                                                                                |
-| `llmApiKey`                | —                              | API key for the LLM provider. **Sensitive** — set via `openclaw config set ... --ref-source env --ref-id OPENAI_API_KEY` to reference an env var (or `--ref-source file`/`exec` for mounted-secret/Vault sources).                                                                                               |
-| `llmBaseUrl`               | —                              | Optional base URL override for OpenAI-compatible providers (e.g. `https://openrouter.ai/api/v1`)                                                                                                                                                                                                                 |
 | `dynamicBankId`            | `true`                         | Enable per-context memory banks                                                                                                                                                                                                                                                                                  |
 | `bankId`                   | —                              | Static bank ID used when `dynamicBankId` is `false`.                                                                                                                                                                                                                                                             |
 | `bankIdPrefix`             | —                              | Prefix for bank IDs (e.g. `"prod"`)                                                                                                                                                                                                                                                                              |
@@ -239,7 +198,7 @@ Optional settings in `~/.openclaw/openclaw.json` under `plugins.entries.hindsigh
 | `recallPromptPreamble`     | built-in string                | Optional introduction for raw memories and summaries. A successful summary also includes the citation lookup hint.                                                                                                                                                                                               |
 | `turnContextMode`          | `"hook"`                       | For user-position recall, `hook` uses the prompt hook, `context-engine` delegates to the v1 Context Engine, and `auto` uses the hook when the engine has no attempt recorded for this turn. System-position recall always uses the hook.                                                                         |
 | `recallInjectionPosition`  | `"user"`                       | Where to inject recalled memories: `user` places them before the user message and preserves the system prompt cache; `prepend` and `append` place them at the start or end of the system prompt.                                                                                                                 |
-| `hindsightApiUrl`          | —                              | External Hindsight API URL (skips local daemon)                                                                                                                                                                                                                                                                  |
+| `hindsightApiUrl`          | —                              | Required remote server URL; defaults to `HINDSIGHT_API_URL`                                                                                                                                                                                                                                                      |
 | `hindsightApiToken`        | —                              | Auth token for external API. **Sensitive** — set via `openclaw config set ... --ref-source env --ref-id HINDSIGHT_API_TOKEN`.                                                                                                                                                                                    |
 | `debugPerfTiming`          | `false`                        | Emit one info-level perf line per `before_prompt_build` (recall path) and `agent_end` (retain path) so you can spot whether latency is in the plugin or upstream. Off by default. Format: `perf: <hook> hook_total=Xms <hook-specific fields>`. Safe in production — uses the existing logger.                   |
 
@@ -468,7 +427,7 @@ Recall queries and retained transcripts strip complete Context Engine, Hindsight
 
 ## OpenClaw compatibility
 
-This fork builds against the official OpenClaw `2026.10.4` SDK and declares that
+This fork builds against the official OpenClaw `2026.12.1` SDK and declares that
 exact peer dependency. Older hosts are not supported by this release.
 
 The entry uses `definePluginEntry` from `openclaw/plugin-sdk/plugin-entry` and
@@ -533,39 +492,10 @@ For full documentation, configuration options, troubleshooting, and development 
 
 ## Development
 
-To test local changes to the Hindsight package before publishing:
-
-1. Add `embedPackagePath` to your plugin config in `~/.openclaw/openclaw.json`:
-
-```json
-{
-  "plugins": {
-    "entries": {
-      "hindsight-memory": {
-        "enabled": true,
-        "config": {
-          "embedPackagePath": "/path/to/hindsight-wt3/hindsight-embed"
-        }
-      }
-    }
-  }
-}
-```
-
-2. The plugin will use `uv run --directory <path> hindsight-embed` instead of `uvx hindsight-embed@latest`
-
-3. To use a specific profile for testing:
-
-```bash
-# Check daemon status
-uvx hindsight-embed@latest -p openclaw daemon status
-
-# View logs
-tail -f ~/.hindsight/profiles/openclaw.log
-
-# List profiles
-uvx hindsight-embed@latest profile list
-```
+To exercise the integration against a running test Hindsight server, set
+`HINDSIGHT_API_URL` to its base URL and run
+`pnpm run test:integration --maxWorkers=1 --no-file-parallelism`. The tests write
+to uniquely named test banks.
 
 ## Backfilling Existing OpenClaw History
 
@@ -584,7 +514,10 @@ By default it mirrors the active plugin settings for:
 - `dynamicBankId`
 - `dynamicBankGranularity`
 - `bankIdPrefix`
-- local daemon vs external `hindsightApiUrl`
+- `hindsightApiUrl` and optional `hindsightApiToken`
+
+Imports use the first nonblank URL from `--api-url`, `hindsightApiUrl`, and
+`HINDSIGHT_API_URL`. Dry runs plan imports offline.
 
 Dry-run example:
 

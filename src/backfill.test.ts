@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
@@ -6,30 +6,9 @@ import { pathToFileURL } from "url";
 import type { BankStats, PluginConfig } from "./types.js";
 import type { BackfillCheckpoint, BackfillPlanEntry } from "./backfill-lib.js";
 
-const managerStart = vi.fn();
-const managerStop = vi.fn();
-const managerGetBaseUrl = vi.fn(() => "http://127.0.0.1:9077");
-
-vi.mock("@vectorize-io/hindsight-all", () => ({
-  HindsightServer: vi.fn(
-    class {
-      start = managerStart;
-      stop = managerStop;
-      getBaseUrl = managerGetBaseUrl;
-    },
-  ),
-}));
-
-beforeAll(async () => {
-  await import("./backfill.js");
-});
-
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  managerStart.mockReset();
-  managerStop.mockReset();
-  managerGetBaseUrl.mockClear();
 });
 
 function makeEntry(bankId: string, sessionId: string): BackfillPlanEntry {
@@ -196,20 +175,48 @@ describe("backfill helpers", () => {
     expect(checkpoint.entries.b.status).toBe("enqueued");
   });
 
-  it("starts local daemon when no external API is configured and health check fails", async () => {
-    const fetchMock = vi.fn().mockRejectedValue(new Error("offline"));
-    vi.stubGlobal("fetch", fetchMock);
+  it("requires a remote URL even when a token is supplied", async () => {
     const { createBackfillRuntime } = await import("./backfill.js");
-    const pluginConfig: PluginConfig = {
-      apiPort: 9077,
-      llmProvider: "openai-codex",
-      llmModel: "gpt-5.4",
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(
+      createBackfillRuntime({ hindsightApiUrl: " " }, undefined, "token", {
+        env: { HINDSIGHT_API_URL: " " },
+      }),
+    ).rejects.toThrow(/hindsightApiUrl or set HINDSIGHT_API_URL/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("prefers the CLI URL, then configuration, then the environment", async () => {
+    const { createBackfillRuntime } = await import("./backfill.js");
+    const options = {
+      env: { HINDSIGHT_API_URL: " https://env.example.test " },
     };
-    const runtime = await createBackfillRuntime(pluginConfig);
-    expect(managerStart).toHaveBeenCalledTimes(1);
-    expect(runtime.apiUrl).toBe("http://127.0.0.1:9077");
-    await runtime.stop();
-    expect(managerStop).toHaveBeenCalledTimes(1);
+    const config = { hindsightApiUrl: " https://config.example.test " };
+    expect(
+      (
+        await createBackfillRuntime(
+          config,
+          "https://cli.example.test",
+          undefined,
+          options,
+        )
+      ).apiUrl,
+    ).toBe("https://cli.example.test");
+    expect(
+      (await createBackfillRuntime(config, undefined, undefined, options))
+        .apiUrl,
+    ).toBe("https://config.example.test");
+    expect(
+      (
+        await createBackfillRuntime(
+          { hindsightApiUrl: " " },
+          undefined,
+          undefined,
+          options,
+        )
+      ).apiUrl,
+    ).toBe("https://env.example.test");
   });
 
   it("falls back to absolute paths when canonicalization fails", async () => {
@@ -297,45 +304,6 @@ describe("backfill helpers", () => {
     await expect(
       createBackfillRuntime(pluginConfig, undefined, undefined, { env: {} }),
     ).rejects.toThrow(/UNSET_HINDSIGHT_API_TOKEN/);
-  });
-
-  it("resolves llmApiKey SecretRef before starting the local daemon", async () => {
-    const fetchMock = vi.fn().mockRejectedValue(new Error("offline"));
-    vi.stubGlobal("fetch", fetchMock);
-    const { HindsightServer } = await import("@vectorize-io/hindsight-all");
-    const serverSpy = vi.mocked(HindsightServer);
-    serverSpy.mockClear();
-
-    const { createBackfillRuntime } = await import("./backfill.js");
-    const pluginConfig = {
-      apiPort: 9077,
-      llmProvider: "openai",
-      llmModel: "gpt-4o-mini",
-      llmApiKey: {
-        source: "env",
-        provider: "default",
-        id: "OPENAI_API_KEY",
-      } as unknown as string,
-    } satisfies PluginConfig;
-
-    const runtime = await createBackfillRuntime(
-      pluginConfig,
-      undefined,
-      undefined,
-      {
-        resolveSecret: vi.fn(async (field) =>
-          field === "llmApiKey" ? "sk-resolved-llm-key" : undefined,
-        ),
-      },
-    );
-    expect(serverSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        env: expect.objectContaining({
-          HINDSIGHT_API_LLM_API_KEY: "sk-resolved-llm-key",
-        }),
-      }),
-    );
-    await runtime.stop();
   });
 
   it("enforces secrets.defaults and provider allowlists on the offline fallback path", async () => {

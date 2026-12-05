@@ -1,5 +1,15 @@
 # Hindsight Memory contributor guide
 
+## Remote server connection
+
+The Gateway service, lazy initialization, knowledge tool execution, and backfill use
+the remote Hindsight HTTP API. Resolve the configured `hindsightApiUrl` before
+`HINDSIGHT_API_URL`. Backfill also accepts an explicit `--api-url` override.
+Keep registration and tool catalog discovery independent of endpoint availability.
+Validate the endpoint before connecting, and check live invocation and audience
+authority before resolving a tool's bank or dispatching HTTP. Backfill planning
+and `--help` must work offline. The API token is the only plugin secret input.
+
 ## Automatic recall and summary injection
 
 The `before_prompt_build` hook and the optional v1 Context Engine contributor share `prepareHindsightTurnContext` in [src/index.ts](src/index.ts) for recall, deadlines, progress events, and the final injected block. [src/recall-summary.ts](src/recall-summary.ts) owns model selection, the tool-free completion, and citation validation. When changing model selection or host LLM permissions, check [Summarize automatic recall](README.md#summarize-automatic-recall) and keep the runtime defaults, manifest, and README in sync.

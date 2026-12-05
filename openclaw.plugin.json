@@ -10,10 +10,6 @@
     "secretInputs": {
       "paths": [
         {
-          "path": "llmApiKey",
-          "expected": "string"
-        },
-        {
           "path": "hindsightApiToken",
           "expected": "string"
         }
@@ -31,16 +27,6 @@
   "configSchema": {
     "type": "object",
     "properties": {
-      "daemonIdleTimeout": {
-        "type": "number",
-        "description": "Deprecated and ignored: the daemon no longer shuts down from inactivity",
-        "default": 0
-      },
-      "embedPort": {
-        "type": "number",
-        "description": "Port for hindsight-embed server (auto-assigned if not specified)",
-        "default": 0
-      },
       "bankMission": {
         "type": "string",
         "description": "Mission stamped onto the bank's reflect_mission column on first use. Only affects the /reflect operation — does not steer retain or recall. Leave unset (or empty) to manage missions out-of-band via PATCH /banks/{id}."
@@ -87,48 +73,9 @@
       "entityLabels": {
         "description": "Controlled vocabulary for entity labels. Either a list of attribute defs (e.g. [{\"name\":\"person\",\"description\":\"Human user\"}]) or a { \"attributes\": [...] } object, passed through to PATCH /banks/{id}/config as entity_labels on first bank use. Other shapes are ignored."
       },
-      "embedVersion": {
-        "type": "string",
-        "description": "hindsight-embed version to use (e.g. 'latest', '0.4.2', or empty for latest)",
-        "default": "latest"
-      },
-      "llmProvider": {
-        "type": "string",
-        "description": "LLM provider for Hindsight memory (e.g. 'openai', 'anthropic', 'gemini', 'groq', 'ollama', 'openai-codex', 'claude-code').",
-        "enum": [
-          "openai",
-          "anthropic",
-          "gemini",
-          "groq",
-          "ollama",
-          "openai-codex",
-          "claude-code"
-        ]
-      },
-      "llmModel": {
-        "type": "string",
-        "description": "LLM model to use (e.g. 'gpt-4o-mini', 'claude-3-5-haiku-20241022'). Used with llmProvider."
-      },
-      "llmApiKey": {
-        "type": ["string", "object"],
-        "description": "API key for the LLM provider used by the Hindsight memory daemon. Set via 'openclaw config set ... --ref-source env --ref-id OPENAI_API_KEY' to reference an env var without storing plaintext."
-      },
-      "llmBaseUrl": {
-        "type": "string",
-        "description": "Optional base URL override for OpenAI-compatible providers (e.g. 'https://openrouter.ai/api/v1')."
-      },
-      "embedPackagePath": {
-        "type": "string",
-        "description": "Local path to hindsight package for development (e.g. '/path/to/hindsight'). When set, uses 'uv run --directory <path>' instead of 'uvx hindsight-embed@latest'."
-      },
-      "apiPort": {
-        "type": "number",
-        "description": "Port for the openclaw profile daemon (default: 9077)",
-        "default": 9077
-      },
       "hindsightApiUrl": {
         "type": "string",
-        "description": "External Hindsight API URL (e.g. 'https://mcp.hindsight.devcraft.team'). When set, skips local daemon and connects directly to this API."
+        "description": "Remote Hindsight HTTP API base URL. Defaults to HINDSIGHT_API_URL when unset."
       },
       "hindsightApiToken": {
         "type": ["string", "object"],
@@ -430,14 +377,6 @@
     "additionalProperties": false
   },
   "uiHints": {
-    "daemonIdleTimeout": {
-      "label": "Daemon Idle Timeout",
-      "placeholder": "deprecated, ignored"
-    },
-    "embedPort": {
-      "label": "Embed Server Port",
-      "placeholder": "0 (auto-assign)"
-    },
     "bankMission": {
       "label": "Bank Mission (reflect)",
       "placeholder": "Custom context for what this agent does..."
@@ -478,38 +417,9 @@
       "label": "Entity Labels",
       "placeholder": "e.g. [{\"name\":\"person\",\"description\":\"Human user\"}]"
     },
-    "embedVersion": {
-      "label": "Hindsight Embed Version",
-      "placeholder": "latest (or pin to specific version like 0.4.2)"
-    },
-    "llmProvider": {
-      "label": "LLM Provider",
-      "placeholder": "e.g. openai, anthropic, gemini, groq"
-    },
-    "llmModel": {
-      "label": "LLM Model",
-      "placeholder": "e.g. gpt-4o-mini, claude-3-5-haiku-20241022"
-    },
-    "llmApiKey": {
-      "label": "LLM API Key",
-      "placeholder": "API key for the chosen LLM provider",
-      "sensitive": true
-    },
-    "llmBaseUrl": {
-      "label": "LLM Base URL",
-      "placeholder": "e.g. https://openrouter.ai/api/v1 (optional)"
-    },
-    "embedPackagePath": {
-      "label": "Local Package Path (Dev)",
-      "placeholder": "/path/to/hindsight (for local development)"
-    },
-    "apiPort": {
-      "label": "API Port",
-      "placeholder": "9077 (default)"
-    },
     "hindsightApiUrl": {
       "label": "External Hindsight API URL",
-      "placeholder": "e.g. https://mcp.hindsight.devcraft.team (leave empty for local daemon)"
+      "placeholder": "https://hindsight.example.com"
     },
     "hindsightApiToken": {
       "label": "External API Token",
