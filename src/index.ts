@@ -14,7 +14,6 @@ import type {
   MemoryResult,
   RetainRequest,
 } from "./types.js";
-import { HindsightServer, type Logger } from "@vectorize-io/hindsight-all";
 import {
   createClient,
   createConfig,
@@ -566,16 +565,6 @@ export const DEFAULT_RETAIN_CONTEXT =
   "and tags in metadata are also operational routing identifiers, " +
   "not human names, project names, or organizations.";
 
-// Logger adapter that routes the embed wrapper's output through openclaw's
-// batched structured logger so messages share the same prefix and respect
-// the configured log level.
-const embedLogger: Logger = {
-  debug: (msg) => log.verbose(msg),
-  info: (msg) => log.info(msg),
-  warn: (msg) => log.warn(msg),
-  error: (msg) => log.error(msg),
-};
-
 // Debug logging: silent by default, enable with debug: true or logLevel: 'debug'
 let debugEnabled = false;
 const debug = (...args: unknown[]) => {
@@ -592,12 +581,9 @@ const debug = (...args: unknown[]) => {
 };
 
 // Module-level state
-let hindsightServer: HindsightServer | null = null;
 let client: HindsightClient | null = null;
-let clientOptions: HindsightClientOptions | null = null;
 let initPromise: Promise<void> | null = null;
 let isInitialized = false;
-let usingExternalApi = false; // Track if using external API (skip daemon management)
 
 // Capability detected once per service.start() against `<apiUrl>/version`.
 // `true` when the Hindsight API supports `update_mode: 'append'` (added in
@@ -849,7 +835,7 @@ let lastReinitAttempt = 0;
 let isReinitInProgress = false;
 const REINIT_COOLDOWN_MS = 30_000;
 
-// Retain queue (both external-API and local-daemon mode)
+// Retain queue
 let retainQueue: RetainQueue | null = null;
 let retainQueueFlushTimer: ReturnType<typeof setInterval> | null = null;
 // Scoped module instances share one process; only one Gateway worker may drain a path.
@@ -1072,41 +1058,14 @@ export function formatCurrentTimeForRecall(
   return `Current time (${offset}): ${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
 }
 
-/** Connect either transport, then apply the same client and bank initialization. */
 async function initializeConnection(
   config: PluginConfig,
-  llmConfig?: ReturnType<typeof detectLLMConfig>,
+  options: HindsightClientOptions,
 ): Promise<string> {
-  const externalApi = detectExternalApi(config);
-  usingExternalApi = Boolean(externalApi.apiUrl);
-  if (externalApi.apiUrl) {
-    await checkExternalApiHealth(externalApi.apiUrl, externalApi.apiToken);
-    await detectAppendCapability(externalApi.apiUrl, externalApi.apiToken);
-    clientOptions = buildClientOptions(externalApi);
-  } else {
-    llmConfig ??= detectLLMConfig(config);
-    hindsightServer = new HindsightServer({
-      profile: "openclaw",
-      port: config.apiPort || 9077,
-      embedVersion: config.embedVersion,
-      embedPackagePath: config.embedPackagePath,
-      env: {
-        HINDSIGHT_API_LLM_PROVIDER: llmConfig.provider || "",
-        HINDSIGHT_API_LLM_API_KEY: llmConfig.apiKey || "",
-        HINDSIGHT_API_LLM_MODEL: llmConfig.model,
-        HINDSIGHT_API_LLM_BASE_URL: llmConfig.baseUrl,
-        HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT: String(
-          config.daemonIdleTimeout ?? 0,
-        ),
-      },
-      logger: embedLogger,
-    });
-    await hindsightServer.start();
-    await detectAppendCapability(hindsightServer.getBaseUrl());
-    clientOptions = { baseUrl: hindsightServer.getBaseUrl() };
-  }
+  await checkExternalApiHealth(options.baseUrl, options.apiKey);
+  await detectAppendCapability(options.baseUrl, options.apiKey);
   banksWithDefaultsApplied.clear();
-  client = new HindsightClient(clientOptions);
+  client = new HindsightClient(options);
   const defaultBankId = deriveBankId(undefined, config);
   if (usesStaticBank(config)) {
     await ensureBankDefaultsApplied(defaultBankId, config);
@@ -1119,17 +1078,14 @@ async function initializeConnection(
  * Lazy re-initialization after startup failure.
  * Called by waitForReady when initPromise rejected but API may now be reachable.
  * Throttled to one attempt per 30s to avoid hammering a down service.
- * Only works if initialization was attempted at least once (isInitialized guard).
+ * Hooks may initialize before the service starts when configuration is available.
  */
 async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
+  const config = configOverride ?? currentPluginConfig;
+  if (!config) return;
+  const options = buildClientOptions(detectExternalApi(config));
   const now = Date.now();
   if (now - lastReinitAttempt < REINIT_COOLDOWN_MS || isReinitInProgress) {
-    return;
-  }
-
-  const config = configOverride ?? currentPluginConfig;
-  if (!config) {
-    debug("[Hindsight] lazyReinit skipped - no plugin config available");
     return;
   }
 
@@ -1138,15 +1094,9 @@ async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
 
   isReinitInProgress = true;
   lastReinitAttempt = now;
-  const externalApi = detectExternalApi(config);
-  if (!externalApi.apiUrl) {
-    isReinitInProgress = false;
-    return; // Only external API mode supports lazy reinit
-  }
-
   debug("[Hindsight] Attempting lazy re-initialization...");
   try {
-    await initializeConnection(config);
+    await initializeConnection(config, options);
     // Replace the rejected initPromise with a resolved one
     initPromise = Promise.resolve();
     debug("[Hindsight] ✓ Lazy re-initialization succeeded");
@@ -3210,110 +3160,31 @@ export function formatMemories(results: MemoryResult[]): string {
     .join("\n\n");
 }
 
-// Providers that authenticate via OAuth or run locally — no API key needed.
-const NO_KEY_REQUIRED_PROVIDERS = new Set([
-  "ollama",
-  "openai-codex",
-  "claude-code",
-  "github-copilot",
-]);
-
-export function detectLLMConfig(pluginConfig?: PluginConfig): {
-  provider?: string;
-  apiKey?: string;
-  model?: string;
-  baseUrl?: string;
-  source: string;
-} {
-  // External API mode: the daemon handles LLM credentials, plugin doesn't need them.
-  const externalApiCheck = detectExternalApi(pluginConfig);
-  if (externalApiCheck.apiUrl) {
-    return {
-      provider: undefined,
-      apiKey: undefined,
-      model: undefined,
-      baseUrl: undefined,
-      source: "external-api-mode-no-llm",
-    };
-  }
-
-  const provider = pluginConfig?.llmProvider;
-  if (!provider) {
-    throw new Error(
-      `No LLM provider configured for the Hindsight memory plugin.\n\n` +
-        `Set the provider via 'openclaw config set':\n` +
-        `  openclaw config set plugins.entries.hindsight-memory.config.llmProvider openai\n\n` +
-        `For providers that need an API key, configure it as a SecretRef so the value\n` +
-        `is read from an env var (or file/exec source) at runtime instead of stored in plain text:\n` +
-        `  openclaw config set plugins.entries.hindsight-memory.config.llmApiKey \\\n` +
-        `      --ref-source env --ref-provider default --ref-id OPENAI_API_KEY\n\n` +
-        `Providers that don't need an API key: ${[...NO_KEY_REQUIRED_PROVIDERS].join(", ")}.\n` +
-        `Or point the plugin at an external Hindsight API by setting hindsightApiUrl instead.`,
-    );
-  }
-
-  const apiKey = pluginConfig?.llmApiKey ?? "";
-  if (!apiKey && !NO_KEY_REQUIRED_PROVIDERS.has(provider)) {
-    throw new Error(
-      `llmProvider is set to "${provider}" but llmApiKey is empty.\n\n` +
-        `Configure it via 'openclaw config set' as a SecretRef:\n` +
-        `  openclaw config set plugins.entries.hindsight-memory.config.llmApiKey \\\n` +
-        `      --ref-source env --ref-provider default --ref-id OPENAI_API_KEY`,
-    );
-  }
-
-  return {
-    provider,
-    apiKey,
-    model: pluginConfig?.llmModel,
-    baseUrl: pluginConfig?.llmBaseUrl,
-    source: "plugin config",
-  };
-}
-
-/**
- * Detect external Hindsight API configuration from plugin config.
- */
-export function detectExternalApi(pluginConfig?: PluginConfig): {
-  apiUrl: string | null;
+export function detectExternalApi(
+  pluginConfig?: PluginConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  apiUrl: string;
   apiToken: string | null;
 } {
+  const apiUrl =
+    pluginConfig?.hindsightApiUrl?.trim() || env.HINDSIGHT_API_URL?.trim();
+  if (!apiUrl) {
+    throw new Error(
+      "Hindsight remote API URL is required: configure plugins.entries.hindsight-memory.config.hindsightApiUrl or set HINDSIGHT_API_URL",
+    );
+  }
   return {
-    apiUrl: pluginConfig?.hindsightApiUrl ?? null,
+    apiUrl,
     apiToken: pluginConfig?.hindsightApiToken ?? null,
   };
 }
 
-/**
- * The Hindsight API this plugin is currently talking to, whichever mode it is
- * in: the configured external API, or the local daemon we spawned ourselves.
- *
- * Capability probing must not care which one it is — the embedded daemon serves
- * the same `/version` endpoint as any other Hindsight API. Treating local-daemon
- * mode as a special case is precisely what left `supportsUpdateModeAppend` stuck
- * at `false` there, silently downgrading every retain to a per-turn document id.
- * (#3686)
- */
-function getActiveApiEndpoint(): {
-  apiUrl: string | null;
-  apiToken: string | null;
-} {
-  const externalApi = detectExternalApi(currentPluginConfig ?? undefined);
-  if (externalApi.apiUrl) return externalApi;
-  return { apiUrl: hindsightServer?.getBaseUrl() ?? null, apiToken: null };
-}
-
-/**
- * Build HindsightClientOptions for the generated hindsight-client. In
- * external-API mode we use the configured URL/token; in local daemon mode
- * the caller overrides with the daemon's base URL after start().
- */
-export function buildClientOptions(externalApi: {
-  apiUrl: string | null;
-  apiToken: string | null;
-}): HindsightClientOptions {
+export function buildClientOptions(
+  externalApi: ReturnType<typeof detectExternalApi>,
+): HindsightClientOptions {
   return {
-    baseUrl: externalApi.apiUrl ?? "",
+    baseUrl: externalApi.apiUrl,
     apiKey: externalApi.apiToken ?? undefined,
   };
 }
@@ -3500,11 +3371,7 @@ async function refreshQueueOperationIdCapability(
     asyncRetainOperationIdCapability = "unknown";
     return "unknown";
   }
-  const endpoint = getActiveApiEndpoint();
-  if (!endpoint.apiUrl) {
-    asyncRetainOperationIdCapability = "unknown";
-    return "unknown";
-  }
+  const endpoint = detectExternalApi(currentPluginConfig);
   return refreshAsyncRetainOperationIdCapability(
     endpoint.apiUrl,
     endpoint.apiToken,
@@ -3520,11 +3387,6 @@ async function refreshQueueOperationIdCapability(
  * `update_mode: 'append'`, every retain on the same session id silently
  * overwrites prior turns server-side, and append itself requires stored
  * document text.
- *
- * Called wherever the plugin (re)connects to an API — external *and* local
- * daemon. It used to hang off the `checkExternalApiHealth` call sites only,
- * which is why local-daemon mode never probed at all and silently retained
- * with per-turn document ids. (#3686)
  */
 async function detectAppendCapability(
   apiUrl: string,
@@ -3718,18 +3580,8 @@ export function getPluginConfig(
     ),
     dispositionEmpathy: normalizeDispositionTrait(config.dispositionEmpathy),
     entityLabels: normalizeEntityLabels(config.entityLabels),
-    embedPort: config.embedPort || 0,
-    daemonIdleTimeout:
-      config.daemonIdleTimeout !== undefined ? config.daemonIdleTimeout : 0,
-    embedVersion: config.embedVersion || "latest",
-    embedPackagePath: config.embedPackagePath,
-    llmProvider: config.llmProvider,
-    llmModel: config.llmModel,
-    llmApiKey: config.llmApiKey,
-    llmBaseUrl: config.llmBaseUrl,
     hindsightApiUrl: config.hindsightApiUrl,
     hindsightApiToken: config.hindsightApiToken,
-    apiPort: config.apiPort || 9077,
     // Dynamic bank ID options (default: enabled)
     dynamicBankId: config.dynamicBankId !== false,
     bankId:
@@ -3942,16 +3794,13 @@ function registerPlugin(api: OpenClawPluginApi) {
         `Context Engine contributor disabled for recallInjectionPosition=${position}; using before_prompt_build`,
       );
 
-    // Register background service for cleanup
-    // IMPORTANT: Heavy initialization (LLM detection, daemon start, API health checks)
-    // happens in service.start() which is ONLY called on gateway start,
-    // not on every CLI command.
     debug("[Hindsight] Registering service...");
     log.info("registering plugin service");
     api.registerService({
       id: "hindsight-memory",
       async start() {
         if (disposed) return;
+        const options = buildClientOptions(detectExternalApi(pluginConfig));
         activeServiceApi = api;
         registerContributor();
         preServiceHookController.abort();
@@ -3966,24 +3815,6 @@ function registerPlugin(api: OpenClawPluginApi) {
           "[Hindsight] Service start called - beginning heavy initialization...",
         );
 
-        // Detect LLM configuration (env vars > plugin config > auto-detect)
-        debug("[Hindsight] Detecting LLM config...");
-        const llmConfig = detectLLMConfig(pluginConfig);
-
-        const baseUrlInfo = llmConfig.baseUrl
-          ? `, base URL: ${llmConfig.baseUrl}`
-          : "";
-        const modelInfo = llmConfig.model || "default";
-
-        if (llmConfig.provider === "ollama") {
-          debug(
-            `[Hindsight] ✓ Using provider: ${llmConfig.provider}, model: ${modelInfo} (${llmConfig.source})`,
-          );
-        } else {
-          debug(
-            `[Hindsight] ✓ Using provider: ${llmConfig.provider}, model: ${modelInfo} (${llmConfig.source}${baseUrlInfo})`,
-          );
-        }
         if (pluginConfig.bankMission) {
           debug(
             `[Hindsight] Custom bank mission configured: "${pluginConfig.bankMission.substring(0, 50)}..."`,
@@ -4007,117 +3838,28 @@ function registerPlugin(api: OpenClawPluginApi) {
           );
         }
 
-        // Detect external API mode
-        const externalApi = detectExternalApi(pluginConfig);
-        usingExternalApi = Boolean(externalApi.apiUrl);
-
-        // Get API port from config (default: 9077)
-        const apiPort = pluginConfig.apiPort || 9077;
-
-        // Both modes get the queue: a local daemon is unreachable while it is
-        // still booting or after it has crashed, and a retain that fails then is
-        // just as lost as one that fails against a remote API. (#3686)
         initRetainQueue(
           pluginConfig,
           startGeneration,
           serviceController.signal,
         );
 
-        if (externalApi.apiUrl) {
-          // External API mode - skip local daemon
-          usingExternalApi = true;
-          debug(`[Hindsight] ✓ Using external API: ${externalApi.apiUrl}`);
-
-          if (externalApi.apiToken) {
-            debug("[Hindsight] API token configured");
-          }
-        } else {
-          debug(`[Hindsight] API Port: ${apiPort}`);
-        }
-
-        // Initialize (runs synchronously in service.start())
-        debug("[Hindsight] Starting initialization...");
         initPromise = (async () => {
+          const wasInitialized = isInitialized;
+          let bankId: string;
           try {
-            const wasInitialized = isInitialized;
-            const defaultBankId = await initializeConnection(
-              pluginConfig,
-              llmConfig,
-            );
-            const mode = usingExternalApi ? "external API" : "local daemon";
-            if (!wasInitialized) {
-              log.info(`initialized (mode: ${mode}, bank: ${defaultBankId})`);
-            }
-            debug(`[Hindsight] ✓ Ready (${mode})`);
+            bankId = await initializeConnection(pluginConfig, options);
           } catch (error) {
-            log.error("initialization error", error);
-            throw error;
-          }
-        })();
-
-        // Wait for initialization to complete
-        try {
-          await initPromise;
-        } catch (error) {
-          log.error("initial initialization failed", error);
-          // Continue to health check below
-        }
-
-        // External API mode: check external API health
-        if (usingExternalApi) {
-          const externalApi = detectExternalApi(pluginConfig);
-          if (externalApi.apiUrl && isInitialized) {
-            try {
-              await checkExternalApiHealth(
-                externalApi.apiUrl,
-                externalApi.apiToken,
-              );
-              await detectAppendCapability(
-                externalApi.apiUrl,
-                externalApi.apiToken,
-              );
-              debug("[Hindsight] External API is healthy");
-              return;
-            } catch (error) {
-              log.error("external API health check failed", error);
-              // Reset state for reinitialization attempt
-              client = null;
-              clientOptions = null;
-              banksWithDefaultsApplied.clear();
-              isInitialized = false;
-            }
-          }
-        } else {
-          // Local daemon mode: check daemon health (handles SIGUSR1 restart case)
-          if (hindsightServer && isInitialized) {
-            const healthy = await hindsightServer.checkHealth();
-            if (healthy) {
-              // Same re-probe the external branch does after its health check:
-              // the daemon may have been restarted (SIGUSR1) onto a different
-              // embed version since we last looked. (#3686)
-              await detectAppendCapability(hindsightServer.getBaseUrl());
-              debug("[Hindsight] Daemon is healthy");
-              return;
-            }
-
-            debug("[Hindsight] Daemon is not responding - reinitializing...");
-            // Reset state for reinitialization
-            hindsightServer = null;
+            log.error("initial initialization failed", error);
             client = null;
-            clientOptions = null;
-            banksWithDefaultsApplied.clear();
             isInitialized = false;
+            banksWithDefaultsApplied.clear();
+            bankId = await initializeConnection(pluginConfig, options);
           }
-        }
-
-        // Reinitialize if needed (fresh start or recovery)
-        if (!isInitialized) {
-          debug("[Hindsight] Reinitializing...");
-          const reinitPluginConfig = getPluginConfig(api);
-          currentPluginConfig = reinitPluginConfig;
-          await initializeConnection(reinitPluginConfig);
-          debug("[Hindsight] Reinitialization complete");
-        }
+          if (!wasInitialized)
+            log.info(`initialized (remote API, bank: ${bankId})`);
+        })();
+        await initPromise;
       },
 
       async stop() {
@@ -4132,12 +3874,6 @@ function registerPlugin(api: OpenClawPluginApi) {
           inflightRecalls.clear();
           recallResultByRunId.clear();
           debug("[Hindsight] Service stopping...");
-
-          // Only stop daemon if in local mode
-          if (!usingExternalApi && hindsightServer) {
-            await hindsightServer.stop();
-            hindsightServer = null;
-          }
 
           // Close retain queue
           if (retainQueueFlushTimer) {
@@ -4155,9 +3891,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           }
 
           client = null;
-          clientOptions = null;
           asyncRetainOperationIdCapability = "unknown";
-          usingExternalApi = false;
           banksWithDefaultsApplied.clear();
           isInitialized = false;
 
@@ -5287,19 +5021,17 @@ ${memoriesFormatted}
     // Register explicit tools independently of automatic memory scope.
     if (typeof api.registerTool === "function") {
       try {
-        const apiUrl = (() => {
-          const ext = detectExternalApi(pluginConfig);
-          return (
-            ext?.apiUrl || `http://localhost:${pluginConfig.apiPort || 9077}`
-          );
-        })();
-        const apiToken = pluginConfig.hindsightApiToken || undefined;
-
+        // The SDK supplies schemas together with delegates. Only copy metadata
+        // here. Execution creates a separate client after checking authority.
         const catalogTools = createKnowledgeTools({
-          apiUrl,
-          apiToken,
+          apiUrl: "",
           bankId: getDefaultBankId(pluginConfig),
-        });
+        }).map(({ name, label, description, parameters }) => ({
+          name,
+          label,
+          description,
+          parameters,
+        }));
         const assertLiveToolAuthority = (
           ctx: OpenClawPluginToolContext<2>,
         ): void => {
@@ -5339,17 +5071,11 @@ ${memoriesFormatted}
                   details: { error: resolution.identityError },
                 };
               }
-              const ext = detectExternalApi(config);
-              const activeApiUrl =
-                ext.apiUrl ||
-                hindsightServer?.getBaseUrl() ||
-                `http://localhost:${config.apiPort || 9077}`;
-              const activeApiToken =
-                ext.apiToken || config.hindsightApiToken || undefined;
+              const options = buildClientOptions(detectExternalApi(config));
               const { invocationClient, rawToolsByName } =
                 createInvocationKnowledgeTools({
-                  apiUrl: activeApiUrl,
-                  apiToken: activeApiToken,
+                  apiUrl: options.baseUrl,
+                  apiToken: options.apiKey,
                   bankId: resolution.bankId,
                   userAgent: USER_AGENT,
                   guard,

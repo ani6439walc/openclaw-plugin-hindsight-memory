@@ -17,7 +17,6 @@ import type {
 const calls = vi.hoisted(() => ({
   retain: vi.fn(async () => ({})),
   client: vi.fn(),
-  server: vi.fn(),
 }));
 vi.mock("@vectorize-io/hindsight-client", () => ({
   HindsightClient: class {
@@ -25,13 +24,6 @@ vi.mock("@vectorize-io/hindsight-client", () => ({
       calls.client(options);
     }
     retain = calls.retain;
-  },
-}));
-vi.mock("@vectorize-io/hindsight-all", () => ({
-  HindsightServer: class {
-    constructor() {
-      calls.server();
-    }
   },
 }));
 import { runCli } from "./backfill.js";
@@ -91,7 +83,6 @@ function fixture() {
 beforeEach(() => {
   calls.retain.mockClear();
   calls.client.mockClear();
-  calls.server.mockClear();
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.stubGlobal(
     "fetch",
@@ -130,7 +121,6 @@ describe("SQLite backfill CLI boundary", () => {
     });
     expect(output.join("\n")).toContain("prepared-bank");
     expect(calls.client).not.toHaveBeenCalled();
-    expect(calls.server).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
     expect(
       existsSync(join(root, "data", "hindsight-backfill-checkpoint.json")),
@@ -148,7 +138,6 @@ describe("SQLite backfill CLI boundary", () => {
       }),
     ).rejects.toThrow(/cold/);
     expect(calls.client).not.toHaveBeenCalled();
-    expect(calls.server).not.toHaveBeenCalled();
     expect(fetch).not.toHaveBeenCalled();
     expect(reader.close).toHaveBeenCalledOnce();
   });

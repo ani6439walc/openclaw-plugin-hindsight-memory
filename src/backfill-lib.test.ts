@@ -224,11 +224,6 @@ describe("backfill planning", () => {
                 provider: "default",
                 id: "HINDSIGHT_API_TOKEN",
               },
-              llmApiKey: {
-                source: "env",
-                provider: "default",
-                id: "OPENAI_API_KEY",
-              },
             },
           },
         },
@@ -236,19 +231,17 @@ describe("backfill planning", () => {
     });
     writeFileSync(
       join(root, ".env"),
-      "HINDSIGHT_API_TOKEN=token-from-dotenv\nOPENAI_API_KEY=key-from-dotenv\n",
+      "HINDSIGHT_API_TOKEN=token-from-dotenv\n",
       "utf8",
     );
 
     const fromDotEnv = loadPluginConfigFromOpenClawRoot(root, {});
     expect(fromDotEnv.hindsightApiToken).toBe("token-from-dotenv");
-    expect(fromDotEnv.llmApiKey).toBe("key-from-dotenv");
 
     const fromCallerEnv = loadPluginConfigFromOpenClawRoot(root, {
       HINDSIGHT_API_TOKEN: "token-from-env",
     });
     expect(fromCallerEnv.hindsightApiToken).toBe("token-from-env");
-    expect(fromCallerEnv.llmApiKey).toBe("key-from-dotenv");
   });
 
   it("keeps unresolved SecretRefs non-fatal when loading config for planning", () => {

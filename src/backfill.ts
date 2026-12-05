@@ -3,7 +3,6 @@ import { existsSync, realpathSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { createRequire } from "module";
 import { fileURLToPath } from "url";
-import { HindsightServer } from "@vectorize-io/hindsight-all";
 import { HindsightClient } from "@vectorize-io/hindsight-client";
 
 function loadPackageVersion(): string {
@@ -17,11 +16,7 @@ function loadPackageVersion(): string {
 }
 
 const USER_AGENT = `openclaw-plugin-hindsight-memory/${loadPackageVersion()}`;
-import {
-  DEFAULT_RETAIN_CONTEXT,
-  detectExternalApi,
-  detectLLMConfig,
-} from "./index.js";
+import { DEFAULT_RETAIN_CONTEXT, detectExternalApi } from "./index.js";
 import type { BankStats, PluginConfig } from "./types.js";
 import {
   buildBackfillPlan,
@@ -71,7 +66,6 @@ interface ParsedArgs {
 interface BackfillRuntime {
   apiUrl: string;
   apiToken?: string;
-  stop(): Promise<void>;
 }
 
 interface BankRuntime {
@@ -265,35 +259,6 @@ async function resolveBackfillSecretField(
   );
 }
 
-function inferApiUrl(
-  pluginConfig: PluginConfig,
-  explicitApiUrl?: string,
-): string {
-  return (
-    explicitApiUrl ||
-    pluginConfig.hindsightApiUrl ||
-    `http://127.0.0.1:${pluginConfig.apiPort || 9077}`
-  );
-}
-
-async function checkHealth(
-  apiUrl: string,
-  apiToken?: string,
-): Promise<boolean> {
-  try {
-    const headers: Record<string, string> = { "User-Agent": USER_AGENT };
-    if (apiToken) headers.Authorization = `Bearer ${apiToken}`;
-    const response = await fetch(`${apiUrl.replace(/\/$/, "")}/health`, {
-      method: "GET",
-      headers,
-      signal: AbortSignal.timeout(5000),
-    });
-    return response.ok;
-  } catch {
-    return false;
-  }
-}
-
 export function filterEntriesForResume(
   entries: BackfillPlanEntry[],
   checkpoint: BackfillCheckpoint,
@@ -382,7 +347,9 @@ export async function createBackfillRuntime(
   explicitApiToken?: string,
   options: BackfillRuntimeSecretOptions = {},
 ): Promise<BackfillRuntime> {
-  const apiUrl = inferApiUrl(pluginConfig, explicitApiUrl);
+  const apiUrl =
+    explicitApiUrl?.trim() ||
+    detectExternalApi(pluginConfig, options.env).apiUrl;
   const apiToken =
     explicitApiToken ||
     (await resolveBackfillSecretField(
@@ -390,64 +357,7 @@ export async function createBackfillRuntime(
       "hindsightApiToken",
       options,
     ));
-  const externalApi = detectExternalApi(pluginConfig);
-  const useExternalApi = !!(
-    explicitApiUrl ||
-    explicitApiToken ||
-    externalApi.apiUrl ||
-    pluginConfig.hindsightApiUrl
-  );
-
-  if (useExternalApi) {
-    return {
-      apiUrl,
-      apiToken,
-      async stop() {},
-    };
-  }
-
-  if (await checkHealth(apiUrl, apiToken)) {
-    return {
-      apiUrl,
-      apiToken,
-      async stop() {},
-    };
-  }
-
-  const resolvedLlmApiKey = await resolveBackfillSecretField(
-    pluginConfig,
-    "llmApiKey",
-    options,
-  );
-  const resolvedPluginConfig: PluginConfig =
-    pluginConfig.llmApiKey !== undefined
-      ? { ...pluginConfig, llmApiKey: resolvedLlmApiKey }
-      : pluginConfig;
-  const llmConfig = detectLLMConfig(resolvedPluginConfig);
-  const manager = new HindsightServer({
-    profile: "openclaw",
-    port: pluginConfig.apiPort || 9077,
-    embedVersion: pluginConfig.embedVersion,
-    embedPackagePath: pluginConfig.embedPackagePath,
-    env: {
-      HINDSIGHT_API_LLM_PROVIDER: llmConfig.provider || "",
-      HINDSIGHT_API_LLM_API_KEY: llmConfig.apiKey || "",
-      HINDSIGHT_API_LLM_MODEL: llmConfig.model,
-      HINDSIGHT_API_LLM_BASE_URL: llmConfig.baseUrl,
-      HINDSIGHT_EMBED_DAEMON_IDLE_TIMEOUT: String(
-        pluginConfig.daemonIdleTimeout ?? 0,
-      ),
-    },
-  });
-  await manager.start();
-
-  return {
-    apiUrl: manager.getBaseUrl(),
-    apiToken: undefined,
-    async stop() {
-      await manager.stop();
-    },
-  };
+  return { apiUrl, apiToken };
 }
 
 /**
@@ -645,160 +555,156 @@ async function runBackfill(
   let failed = 0;
   let finalized = 0;
 
-  try {
-    for (const entryKey of alreadyEnqueuedKeys) {
-      const checkpointEntry = checkpoint.entries[entryKey];
-      if (!checkpointEntry) continue;
-      let bankRuntime = bankRuntimes.get(checkpointEntry.bankId);
-      if (!bankRuntime) {
-        bankRuntime = {
-          bankId: checkpointEntry.bankId,
-          touchedEntryKeys: [],
-          initialFailedOperations:
-            (
-              await getInitialBankStats(
-                runtime.apiUrl,
-                runtime.apiToken,
-                checkpointEntry.bankId,
-              )
-            )?.failed_operations ?? 0,
-          missionApplied: false,
-        };
-        bankRuntimes.set(checkpointEntry.bankId, bankRuntime);
-      }
-      bankRuntime.touchedEntryKeys.push(entryKey);
+  for (const entryKey of alreadyEnqueuedKeys) {
+    const checkpointEntry = checkpoint.entries[entryKey];
+    if (!checkpointEntry) continue;
+    let bankRuntime = bankRuntimes.get(checkpointEntry.bankId);
+    if (!bankRuntime) {
+      bankRuntime = {
+        bankId: checkpointEntry.bankId,
+        touchedEntryKeys: [],
+        initialFailedOperations:
+          (
+            await getInitialBankStats(
+              runtime.apiUrl,
+              runtime.apiToken,
+              checkpointEntry.bankId,
+            )
+          )?.failed_operations ?? 0,
+        missionApplied: false,
+      };
+      bankRuntimes.set(checkpointEntry.bankId, bankRuntime);
+    }
+    bankRuntime.touchedEntryKeys.push(entryKey);
+  }
+
+  for (const entry of entriesToEnqueue) {
+    let bankRuntime = bankRuntimes.get(entry.bankId);
+    if (!bankRuntime) {
+      bankRuntime = {
+        bankId: entry.bankId,
+        touchedEntryKeys: [],
+        initialFailedOperations:
+          (
+            await getInitialBankStats(
+              runtime.apiUrl,
+              runtime.apiToken,
+              entry.bankId,
+            )
+          )?.failed_operations ?? 0,
+        missionApplied: false,
+      };
+      bankRuntimes.set(entry.bankId, bankRuntime);
     }
 
-    for (const entry of entriesToEnqueue) {
-      let bankRuntime = bankRuntimes.get(entry.bankId);
-      if (!bankRuntime) {
-        bankRuntime = {
-          bankId: entry.bankId,
-          touchedEntryKeys: [],
-          initialFailedOperations:
-            (
-              await getInitialBankStats(
-                runtime.apiUrl,
-                runtime.apiToken,
-                entry.bankId,
-              )
-            )?.failed_operations ?? 0,
-          missionApplied: false,
-        };
-        bankRuntimes.set(entry.bankId, bankRuntime);
-      }
+    if (!bankRuntime.missionApplied && pluginConfig.bankMission) {
+      await client.createBank(entry.bankId, {
+        reflectMission: pluginConfig.bankMission,
+      });
+    }
 
+    if (
+      typeof args.maxPendingOperations === "number" &&
+      args.maxPendingOperations >= 0
+    ) {
+      await waitForBankQueue(
+        runtime.apiUrl,
+        runtime.apiToken,
+        entry.bankId,
+        args.maxPendingOperations,
+      );
+    }
+
+    try {
+      const metadata: Record<string, string> = {
+        source: "openclaw-backfill",
+        agent_id: entry.agentId,
+        session_id: entry.sessionId,
+        retained_at: new Date().toISOString(),
+      };
+      if (entry.filePath) metadata.file_path = entry.filePath;
+      if (entry.source.kind === "sqlite") {
+        metadata.transcript_source = "sqlite";
+        metadata.store_path = entry.source.storePath;
+        if (entry.source.sessionKey)
+          metadata.session_key = entry.source.sessionKey;
+      }
+      if (entry.startedAt) {
+        metadata.session_started_at = entry.startedAt;
+      }
+      await client.retain(entry.bankId, entry.transcript, {
+        documentId: entry.documentId,
+        context: pluginConfig.retainContext || DEFAULT_RETAIN_CONTEXT,
+        metadata,
+        async: true,
+      });
+      checkpoint.entries[checkpointKey(entry)] = {
+        status: "enqueued",
+        bankId: entry.bankId,
+        filePath: entry.filePath,
+        source: entry.source,
+        sessionId: entry.sessionId,
+        updatedAt: new Date().toISOString(),
+      };
+      bankRuntime.touchedEntryKeys.push(checkpointKey(entry));
       if (!bankRuntime.missionApplied && pluginConfig.bankMission) {
         await client.createBank(entry.bankId, {
           reflectMission: pluginConfig.bankMission,
         });
-      }
-
-      if (
-        typeof args.maxPendingOperations === "number" &&
-        args.maxPendingOperations >= 0
-      ) {
-        await waitForBankQueue(
-          runtime.apiUrl,
-          runtime.apiToken,
-          entry.bankId,
-          args.maxPendingOperations,
-        );
-      }
-
-      try {
-        const metadata: Record<string, string> = {
-          source: "openclaw-backfill",
-          agent_id: entry.agentId,
-          session_id: entry.sessionId,
-          retained_at: new Date().toISOString(),
-        };
-        if (entry.filePath) metadata.file_path = entry.filePath;
-        if (entry.source.kind === "sqlite") {
-          metadata.transcript_source = "sqlite";
-          metadata.store_path = entry.source.storePath;
-          if (entry.source.sessionKey)
-            metadata.session_key = entry.source.sessionKey;
-        }
-        if (entry.startedAt) {
-          metadata.session_started_at = entry.startedAt;
-        }
-        await client.retain(entry.bankId, entry.transcript, {
-          documentId: entry.documentId,
-          context: pluginConfig.retainContext || DEFAULT_RETAIN_CONTEXT,
-          metadata,
-          async: true,
-        });
-        checkpoint.entries[checkpointKey(entry)] = {
-          status: "enqueued",
-          bankId: entry.bankId,
-          filePath: entry.filePath,
-          source: entry.source,
-          sessionId: entry.sessionId,
-          updatedAt: new Date().toISOString(),
-        };
-        bankRuntime.touchedEntryKeys.push(checkpointKey(entry));
-        if (!bankRuntime.missionApplied && pluginConfig.bankMission) {
-          await client.createBank(entry.bankId, {
-            reflectMission: pluginConfig.bankMission,
-          });
-          bankRuntime.missionApplied = true;
-        }
-        saveCheckpoint(args.checkpointPath, checkpoint);
-        console.log(
-          `${entry.agentId}\t${entry.bankId}\t${entry.sessionId}\tenqueued`,
-        );
-        imported += 1;
-      } catch (error) {
-        checkpoint.entries[checkpointKey(entry)] = {
-          status: "failed",
-          bankId: entry.bankId,
-          filePath: entry.filePath,
-          source: entry.source,
-          sessionId: entry.sessionId,
-          updatedAt: new Date().toISOString(),
-          error: error instanceof Error ? error.message : String(error),
-        };
-        saveCheckpoint(args.checkpointPath, checkpoint);
-        failed += 1;
-        console.error(
-          `${entry.agentId}\t${entry.bankId}\t${entry.sessionId}\tfailed\t${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
-
-    if (args.waitUntilDrained && bankRuntimes.size > 0) {
-      const finalStatsByBank = await waitForBanksToDrain(
-        runtime.apiUrl,
-        runtime.apiToken,
-        bankRuntimes.keys(),
-      );
-      const touchedEntriesByBank = new Map(
-        Array.from(bankRuntimes.entries()).map(([bankId, value]) => [
-          bankId,
-          value.touchedEntryKeys,
-        ]),
-      );
-      const initialFailedByBank = new Map(
-        Array.from(bankRuntimes.entries()).map(([bankId, value]) => [
-          bankId,
-          value.initialFailedOperations,
-        ]),
-      );
-      const finalization = applyDrainResults(
-        checkpoint,
-        touchedEntriesByBank,
-        finalStatsByBank,
-        initialFailedByBank,
-      );
-      finalized = finalization.completed;
-      for (const warning of finalization.warnings) {
-        console.warn(warning);
+        bankRuntime.missionApplied = true;
       }
       saveCheckpoint(args.checkpointPath, checkpoint);
+      console.log(
+        `${entry.agentId}\t${entry.bankId}\t${entry.sessionId}\tenqueued`,
+      );
+      imported += 1;
+    } catch (error) {
+      checkpoint.entries[checkpointKey(entry)] = {
+        status: "failed",
+        bankId: entry.bankId,
+        filePath: entry.filePath,
+        source: entry.source,
+        sessionId: entry.sessionId,
+        updatedAt: new Date().toISOString(),
+        error: error instanceof Error ? error.message : String(error),
+      };
+      saveCheckpoint(args.checkpointPath, checkpoint);
+      failed += 1;
+      console.error(
+        `${entry.agentId}\t${entry.bankId}\t${entry.sessionId}\tfailed\t${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-  } finally {
-    await runtime.stop();
+  }
+
+  if (args.waitUntilDrained && bankRuntimes.size > 0) {
+    const finalStatsByBank = await waitForBanksToDrain(
+      runtime.apiUrl,
+      runtime.apiToken,
+      bankRuntimes.keys(),
+    );
+    const touchedEntriesByBank = new Map(
+      Array.from(bankRuntimes.entries()).map(([bankId, value]) => [
+        bankId,
+        value.touchedEntryKeys,
+      ]),
+    );
+    const initialFailedByBank = new Map(
+      Array.from(bankRuntimes.entries()).map(([bankId, value]) => [
+        bankId,
+        value.initialFailedOperations,
+      ]),
+    );
+    const finalization = applyDrainResults(
+      checkpoint,
+      touchedEntriesByBank,
+      finalStatsByBank,
+      initialFailedByBank,
+    );
+    finalized = finalization.completed;
+    for (const warning of finalization.warnings) {
+      console.warn(warning);
+    }
+    saveCheckpoint(args.checkpointPath, checkpoint);
   }
 
   const summary = {

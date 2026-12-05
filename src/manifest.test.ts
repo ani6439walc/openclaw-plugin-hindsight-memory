@@ -80,6 +80,14 @@ describe("openclaw.plugin.json", () => {
     ).toEqual([]);
   });
 
+  it("validates a strict schema and only declares the remote API token as a secret", () => {
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
+    expect(manifest.configSchema.additionalProperties).toBe(false);
+    expect(manifest.configContracts.secretInputs.paths).toEqual([
+      { path: "hindsightApiToken", expected: "string" },
+    ]);
+  });
+
   it("declares contracts.tools matching registered knowledge tool names", () => {
     const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
     expect(manifest.contracts.tools).toEqual(REGISTERED_KNOWLEDGE_TOOL_NAMES);

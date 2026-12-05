@@ -102,6 +102,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     });
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   function registerPluginWithConfig(
@@ -173,6 +174,30 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       "memory_store",
       "knowledge_page",
     ]);
+  });
+
+  it("discovers tools without a URL and rejects service, lazy client and tool initialization before HTTP", async () => {
+    vi.stubEnv("HINDSIGHT_API_URL", " ");
+    const descriptor = registerPluginWithConfig({
+      hindsightApiUrl: " ",
+      dynamicBankId: false,
+    });
+    const tools = descriptor.create({ assertInvocationCurrent() {} });
+    expect(tools.map((t) => t.name)).toEqual(registeredMeta?.names);
+    const message = /hindsightApiUrl or set HINDSIGHT_API_URL/;
+    await expect(
+      (globalThis as any).__hindsightClient.waitForReady(),
+    ).rejects.toThrow(message);
+    await expect(registeredService!.start!({})).rejects.toThrow(message);
+    for (const tool of tools)
+      await expect(tool.execute("missing", {})).rejects.toThrow(message);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    vi.stubEnv("HINDSIGHT_API_URL", " https://env.example.test ");
+    await tools
+      .find((t) => t.name === "memory_recall")!
+      .execute("configured", { memory_id: "test-unit" });
+    expect(new URL(lastFetchUrl()).origin).toBe("https://env.example.test");
   });
 
   it("reads an exact cited unit in the authorized bank and rejects ambiguous inputs", async () => {

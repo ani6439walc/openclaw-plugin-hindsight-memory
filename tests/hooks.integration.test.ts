@@ -7,7 +7,7 @@
  * orchestrates them correctly without requiring a full LLM pipeline.
  *
  * Requirements:
- *   Running Hindsight API at HINDSIGHT_API_URL (default: http://localhost:8888)
+ *   Running Hindsight API at HINDSIGHT_API_URL
  *
  * Run:
  *   npm run test:integration
@@ -37,8 +37,9 @@ const RUN_PREFIX = `openclaw_hooks_${Date.now()}_${randomUUID().slice(0, 8)}`;
 const handles: MockApiHandle[] = [];
 const queueDirs: string[] = [];
 
-const HINDSIGHT_API_URL =
-  process.env.HINDSIGHT_API_URL || "http://localhost:8888";
+const HINDSIGHT_API_URL = process.env.HINDSIGHT_API_URL?.trim();
+if (!HINDSIGHT_API_URL)
+  throw new Error("Set HINDSIGHT_API_URL to a test Hindsight server");
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -193,8 +194,7 @@ beforeAll(async () => {
   const pluginFn = mod.default;
   const getClient = mod.getClient;
 
-  // Plugin runs in external API mode (talks to the running test API), so no LLM
-  // credentials are needed in the plugin config — the daemon handles them.
+  // Memory extraction uses the model configured on the test server.
   const handle = createMockApi({
     hindsightApiUrl: HINDSIGHT_API_URL,
     dynamicBankId: true,

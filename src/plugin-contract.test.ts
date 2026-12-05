@@ -919,7 +919,6 @@ describe("official OpenClaw plugin contracts", () => {
       const secretPrompt =
         "PRIVATE_SYNTHETIC_PROMPT_BODY_DO_NOT_LOG remember my rotation key";
       const secretApiToken = "hs_secret_synthetic_api_token_999";
-      const secretLlmKey = "sk_secret_synthetic_llm_key_888";
       const targetVictimBank = "synthetic-bank-victim-user-id";
 
       const fixture = await register({
@@ -927,7 +926,6 @@ describe("official OpenClaw plugin contracts", () => {
         dynamicBankGranularity: ["user"],
         bankIdPrefix: "synthetic-bank",
         hindsightApiToken: secretApiToken,
-        llmApiKey: secretLlmKey,
         scope: {},
         logLevel: "debug",
         debug: true,
@@ -962,7 +960,6 @@ describe("official OpenClaw plugin contracts", () => {
       );
       expect(combinedLogs).not.toContain("PRIVATE_SYNTHETIC_PROMPT_BODY");
       expect(combinedLogs).not.toContain(secretApiToken);
-      expect(combinedLogs).not.toContain(secretLlmKey);
       expect(combinedLogs).not.toContain(targetVictimBank);
       expect(combinedLogs).not.toContain("victim-user-id");
     });
