@@ -2,8 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   composeRecallQuery,
   extractRecallQuery,
+  extractInlineRetainTags,
   prepareRetentionTranscript,
   stripMemoryTags,
+  filterInternalAndOperationalTurns,
+  isInternalOrOperationalTurnMessage,
+  isUserTurnInitiator,
+  sliceLastTurnsByUserBoundary,
 } from "./index.js";
 
 const injectedContext = [
@@ -142,6 +147,7 @@ describe("plugin context sanitization", () => {
     "skill_harness_plugin",
     "hindsight_memory_plugin",
     "active_memory_plugin",
+    "openclaw_turn_context",
     "hindsight_memories",
     "relevant_memories",
   ])(
@@ -179,6 +185,88 @@ describe("plugin context sanitization", () => {
         { type: "text", text: "After" },
       ]);
       expect(messages).toEqual(original);
+    },
+  );
+});
+
+describe("Context Engine turn boundaries", () => {
+  const envelope =
+    '<openclaw_turn_context version="1">\n' +
+    injectedContext +
+    "\n</openclaw_turn_context>";
+  it("excludes retain tags from injected evidence", () => {
+    const text =
+      '<openclaw_turn_context version="1"><retain_tags>hidden</retain_tags></openclaw_turn_context> question <retain_tags>real</retain_tags>';
+    expect(extractInlineRetainTags(text)).toEqual(["real"]);
+  });
+  describe.each(["", "[Sat 2026-12-05 14:00 GMT+8] "])(
+    "timestamp prefix %j",
+    (prefix) => {
+      const text = prefix + envelope;
+      const carrier = { role: "user", content: [{ type: "text", text }] };
+      const question = (n: number) => ({
+        role: "user",
+        content: "Question " + n,
+      });
+      const reply = { role: "assistant", content: "A real answer." };
+      it("removes only the carrier, preserving genuine mixed content and following replies", () => {
+        expect(stripMemoryTags(text)).toBe("");
+        for (const content of [text, carrier.content]) {
+          expect(isUserTurnInitiator({ role: "user", content })).toBe(false);
+          expect(
+            isInternalOrOperationalTurnMessage({ role: "user", content }),
+          ).toBe(true);
+          expect(
+            filterInternalAndOperationalTurns([
+              question(1),
+              { role: "user", content },
+              reply,
+            ]),
+          ).toEqual([question(1), reply]);
+        }
+        const mixed = { role: "user", content: text + "\nWhat about it?" };
+        expect(isUserTurnInitiator(mixed)).toBe(true);
+        expect(isInternalOrOperationalTurnMessage(mixed)).toBe(false);
+        expect(
+          prepareRetentionTranscript([mixed], { retainToolCalls: false })
+            ?.transcript,
+        ).toContain("What about it?");
+        expect(
+          isUserTurnInitiator({
+            ...carrier,
+            content: [...carrier.content, { type: "image" }],
+          }),
+        ).toBe(true);
+      });
+      it.each([1, 20])(
+        "preserves the same transcript and window boundaries every %i turns",
+        (n) => {
+          const messages = Array.from({ length: n + 2 }, (_, i) => [
+            question(i),
+            reply,
+          ]).flat();
+          const withCarriers = messages.flatMap((msg) =>
+            msg.role === "user" ? [carrier, msg] : [msg, carrier],
+          );
+          const config = { retainEveryNTurns: n, retainToolCalls: false };
+          const expected = prepareRetentionTranscript(
+            sliceLastTurnsByUserBoundary(messages, n),
+            config,
+            n > 1,
+          );
+          const actual = prepareRetentionTranscript(
+            sliceLastTurnsByUserBoundary(withCarriers, n),
+            config,
+            n > 1,
+          );
+          expect(actual).toEqual(expected);
+          expect(actual?.messageCount).toBe(2 * n);
+          expect(actual?.transcript).not.toContain("openclaw_turn_context");
+          expect(
+            prepareRetentionTranscript([carrier], config, n > 1),
+          ).toBeNull();
+        },
+      );
     },
   );
 });

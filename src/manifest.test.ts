@@ -187,3 +187,33 @@ describe("decision configuration", () => {
     },
   );
 });
+
+describe("turnContextMode configuration", () => {
+  const { configSchema } = JSON.parse(readFileSync(manifestPath, "utf-8"));
+  const validator = createJsonSchemaValidatorProvider({
+    dialect: "draft7",
+    formats: new Map(),
+  }).getValidator(configSchema);
+  it("defaults to hook in runtime and manifest", () => {
+    expect(configSchema.properties.turnContextMode.default).toBe("hook");
+    expect(getPluginConfig({}).turnContextMode).toBe("hook");
+  });
+  it.each(["hook", "auto", "context-engine"])(
+    "accepts %s",
+    (turnContextMode) => {
+      expect(validator.check({ turnContextMode })).toBe(true);
+      expect(
+        getPluginConfig({ pluginConfig: { turnContextMode } }).turnContextMode,
+      ).toBe(turnContextMode);
+    },
+  );
+  it.each(["", "invalid", false, 0, null, {}])(
+    "rejects %j",
+    (turnContextMode) => {
+      expect(validator.check({ turnContextMode })).toBe(false);
+      expect(() =>
+        getPluginConfig({ pluginConfig: { turnContextMode } }),
+      ).toThrow(/turnContextMode/);
+    },
+  );
+});
