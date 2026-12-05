@@ -1160,8 +1160,8 @@ async function lazyReinit(configOverride?: PluginConfig): Promise<void> {
 }
 
 // Process-local state shared by hooks and the service owner.
-if (typeof global !== "undefined") {
-  (global as any).__hindsightClient = {
+function createClientBridge() {
+  return {
     getClient: () => client,
     waitForReady: async () => {
       if (isInitialized) {
@@ -1217,6 +1217,9 @@ if (typeof global !== "undefined") {
     getPluginConfig: () => currentPluginConfig,
   };
 }
+const clientBridge = createClientBridge();
+// Keep the pre-registration CLI bridge without replacing a live service on import.
+(globalThis as any).__hindsightClient ??= clientBridge;
 
 // Default bank name (fallback when channel context not available)
 const DEFAULT_BANK_NAME = "openclaw";
@@ -3867,19 +3870,20 @@ function registerPlugin(api: OpenClawPluginApi) {
     );
     // Invalid config must not mark the API as registered and prevent a retry.
     _registeredApis.add(api);
-    // If logLevel is 'debug', also enable legacy debug flag
-    debugEnabled = pluginConfig.debug ?? pluginConfig.logLevel === "debug";
-
-    // Configure structured logger — route through OpenClaw's api.logger for consistent formatting
-    if (api.logger) setApiLogger(api.logger);
-    configureLogger({
-      logLevel:
-        pluginConfig.logLevel ?? (pluginConfig.debug ? "debug" : "info"),
-      logSummaryIntervalMs: pluginConfig.logSummaryIntervalMs,
-    });
-
-    // Store config globally for bank ID derivation in hooks
-    currentPluginConfig = pluginConfig;
+    const ownsTurnContextContributor =
+      api.registrationMode === undefined || api.registrationMode === "full";
+    if (ownsTurnContextContributor) {
+      // Discovery can reuse this module or load its own copy in the same process.
+      currentPluginConfig = pluginConfig;
+      (globalThis as any).__hindsightClient = clientBridge;
+      debugEnabled = pluginConfig.debug ?? pluginConfig.logLevel === "debug";
+      if (api.logger) setApiLogger(api.logger);
+      configureLogger({
+        logLevel:
+          pluginConfig.logLevel ?? (pluginConfig.debug ? "debug" : "info"),
+        logSummaryIntervalMs: pluginConfig.logSummaryIntervalMs,
+      });
+    }
 
     debug(
       "[Hindsight] Plugin loaded successfully (deferred heavy init to gateway start)",
@@ -3887,7 +3891,9 @@ function registerPlugin(api: OpenClawPluginApi) {
 
     const position = pluginConfig.recallInjectionPosition ?? "user";
     const usesContextEngine =
-      pluginConfig.turnContextMode !== "hook" && position === "user";
+      ownsTurnContextContributor &&
+      pluginConfig.turnContextMode !== "hook" &&
+      position === "user";
     let unregisterContributor: (() => void) | undefined;
     let disposed = false;
     function registerContributor() {
@@ -3927,7 +3933,11 @@ function registerPlugin(api: OpenClawPluginApi) {
         unregisterContributor = undefined;
       };
     }
-    if (pluginConfig.turnContextMode !== "hook" && position !== "user")
+    if (
+      ownsTurnContextContributor &&
+      pluginConfig.turnContextMode !== "hook" &&
+      position !== "user"
+    )
       log.info(
         `Context Engine contributor disabled for recallInjectionPosition=${position}; using before_prompt_build`,
       );

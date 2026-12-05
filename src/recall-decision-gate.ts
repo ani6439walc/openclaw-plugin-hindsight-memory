@@ -1,13 +1,30 @@
 import type {
   DecisionBatch,
   DecisionRuntimeV1,
+  UnavailableReason,
 } from "openclaw/plugin-sdk/decisions";
+import { verbose as debug } from "./logger.js";
 import type { DecisionConfig } from "./types.js";
 
 export const DECISION_CONTEXT_MAX_CHARS = 1000;
 export const DECISION_CONTEXT_MAX_TOTAL_CHARS = 6000;
 const LATEST_MESSAGE_MAX_CHARS = 4000;
 const QUESTION_KEY = "needs_memory_recall";
+// Only host reason codes are safe to log if a runtime returns a malformed outcome.
+const unavailableReasons = new Set<UnavailableReason>([
+  "credentials-unavailable",
+  "authentication",
+  "rate-limited",
+  "transport",
+  "unsupported-input",
+  "invalid-response",
+  "disabled",
+  "not-configured",
+  "retiring",
+  "overloaded",
+  "circuit-open",
+  "deadline",
+]);
 const QUESTIONS = {
   [QUESTION_KEY]: {
     type: "boolean",
@@ -152,6 +169,9 @@ export async function evaluateRecallDecision(
   }
   assertCurrent?.();
   if (outcome?.status === "unavailable" && typeof outcome.reason === "string") {
+    debug(
+      `decision unavailable: ${unavailableReasons.has(outcome.reason) ? outcome.reason : "unknown"}`,
+    );
     return {
       status: "fallback",
       reason: outcome.reason === "deadline" ? "timeout" : "unavailable",
