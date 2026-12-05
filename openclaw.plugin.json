@@ -375,6 +375,12 @@
         "description": "Timeout for auto-recall in milliseconds. Increase if recall times out with high budget.",
         "default": 10000
       },
+      "turnContextMode": {
+        "type": "string",
+        "enum": ["hook", "context-engine", "auto"],
+        "default": "hook",
+        "description": "Prepare user-position recall in the prompt hook, the Context Engine, or the Context Engine with hook fallback."
+      },
       "recallInjectionPosition": {
         "type": "string",
         "enum": ["prepend", "append", "user"],
@@ -647,6 +653,9 @@
     "recallTimeoutMs": {
       "label": "Recall Timeout (ms)",
       "placeholder": "10000 (default)"
+    },
+    "turnContextMode": {
+      "label": "Turn Context Mode"
     },
     "recallInjectionPosition": {
       "label": "Recall Injection Position",

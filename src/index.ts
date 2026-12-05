@@ -27,6 +27,12 @@ import {
 } from "@vectorize-io/hindsight-client";
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
+import {
+  getOrCreateTurnContextRegistry,
+  hashTurnPrompt,
+  type TurnContextRequest,
+  type TurnContextContribution,
+} from "./turn-context-registry.js";
 import { RetainQueue } from "./retain-queue.js";
 import { compileSessionPatterns } from "./session-patterns.js";
 import { normalizeMemoryScope, shouldSkipSession } from "./session-scope.js";
@@ -616,6 +622,7 @@ const MIN_VERSION_FOR_ASYNC_RETAIN_OPERATION_ID = "0.8.6";
 // Store the current plugin config for bank ID derivation
 let currentPluginConfig: PluginConfig | null = null;
 let serviceGeneration = 0;
+let activeServiceApi: OpenClawPluginApi | undefined;
 let serviceAbortController: AbortController | null = null;
 // External-API hooks can lazy-initialize before the first service.start(). Keep
 // that hook lifetime cancellable for both recall and retention.
@@ -627,12 +634,8 @@ const banksWithDefaultsApplied = new Set<string>();
 // In-flight recall deduplication: concurrent recalls for the same bank reuse one promise
 import type { RecallResponse } from "./types.js";
 const inflightRecalls = new Map<string, Promise<RecallResponse>>();
-type CachedRecallPromptResult = {
-  prependContext?: string;
-  prependSystemContext?: string;
-  appendSystemContext?: string;
-} | null;
-const recallResultByRunId = new Map<string, CachedRecallPromptResult>();
+type PreparedRecall = { contextMessage: string; itemsCount: number };
+const recallResultByRunId = new Map<string, PreparedRecall | null>();
 
 // Bank-scoped recall handle created by getClientForContext(). Retention is
 // delivered separately by the durable outbox worker.
@@ -1338,11 +1341,18 @@ function getStaticBankId(pluginConfig: PluginConfig): string {
  * Includes current plugin wrappers, native Active Memory and legacy memory tags.
  */
 export function stripMemoryTags(content: string): string {
-  return content.replace(injectedContextBlockPattern(), "");
+  const cleaned = content.replace(injectedContextBlockPattern(), "");
+  if (
+    cleaned !== content &&
+    /<openclaw_turn_context\b/i.test(content) &&
+    !stripInlineTimestampPrefix(cleaned).trim()
+  )
+    return "";
+  return cleaned;
 }
 
 function injectedContextBlockPattern(): RegExp {
-  return /(?:Context:\s*)?<(hindsight_memory_plugin|skill_harness_plugin|active_memory_plugin|hindsight_memories|relevant_memories)\b[^>]*>[\s\S]*?<\/\1>/gi;
+  return /(?:Context:\s*)?<(openclaw_turn_context|hindsight_memory_plugin|skill_harness_plugin|active_memory_plugin|hindsight_memories|relevant_memories)\b[^>]*>[\s\S]*?<\/\1>/gi;
 }
 
 /** Strip complete injected blocks across text parts without moving other blocks. */
@@ -1403,7 +1413,8 @@ export function extractInlineRetainTags(content: string): string[] {
     /<(?:hindsight_)?retain_tags>([\s\S]*?)<\/(?:hindsight_)?retain_tags>/gi;
   let match: RegExpExecArray | null;
 
-  while ((match = blockRe.exec(content)) !== null) {
+  const userContent = stripMemoryTags(content);
+  while ((match = blockRe.exec(userContent)) !== null) {
     const normalized = normalizeRetainTags(match[1]);
     for (const tag of normalized) {
       if (!tags.includes(tag)) {
@@ -2650,6 +2661,24 @@ export function isContinuationRetryPromptMessage(
   return isContinuationRetryPromptText(cleaned);
 }
 
+/** Recognize a standalone Context Engine envelope while preserving mixed user input. */
+function isOpenClawTurnContextMessage(
+  msg: OpenClawMessage | null | undefined,
+): boolean {
+  if (msg?.role !== "user") return false;
+  if (
+    Array.isArray(msg.content) &&
+    msg.content.some((block) => block?.type && block.type !== "text")
+  )
+    return false;
+  const text = stripInlineTimestampPrefix(extractMessageText(msg.content));
+  const remainder = text.replace(
+    /<openclaw_turn_context\b[^>]*>[\s\S]*?<\/openclaw_turn_context>/gi,
+    "",
+  );
+  return remainder !== text && !remainder.trim();
+}
+
 /**
  * Determine whether a message initiates an actual user turn (as opposed to
  * synthetic messages like tool results or mid-turn continuation prompts
@@ -2659,7 +2688,11 @@ export function isUserTurnInitiator(
   msg: OpenClawMessage | null | undefined,
 ): boolean {
   if (!msg || msg.role !== "user") return false;
-  if (isContinuationRetryPromptMessage(msg)) return false;
+  if (
+    isContinuationRetryPromptMessage(msg) ||
+    isOpenClawTurnContextMessage(msg)
+  )
+    return false;
   const content = msg.content;
   if (typeof content === "string") return true;
   if (Array.isArray(content)) {
@@ -2719,7 +2752,8 @@ export function isInternalOrOperationalTurnMessage(
 ): boolean {
   if (!msg || typeof msg !== "object") return false;
 
-  if (msg.trigger === "subagent") return true;
+  if (msg.trigger === "subagent" || isOpenClawTurnContextMessage(msg))
+    return true;
   if (isInternalProvenance(msg.inputProvenance ?? msg.provenance)) return true;
 
   const hadProtectedContext = hasProtectedRuntimeContext(msg.content);
@@ -2757,7 +2791,10 @@ export function filterInternalAndOperationalTurns<T extends OpenClawMessage>(
   let skipTurn = false;
   let hasGenuineUser = false;
   for (const msg of messages) {
-    if (isContinuationRetryPromptMessage(msg)) {
+    if (
+      isContinuationRetryPromptMessage(msg) ||
+      isOpenClawTurnContextMessage(msg)
+    ) {
       continue;
     }
     if (isUserTurnInitiator(msg)) {
@@ -3622,6 +3659,14 @@ export function getPluginConfig(
       `${removedSetting} has been removed. Tools are always enabled; migrate automatic memory exclusions to scope.skipRecallSessions and scope.skipRetainSessions. Provider exclusions require an explicit session-pattern migration.`,
     );
   }
+  const mode = config.turnContextMode;
+  if (
+    mode !== undefined &&
+    mode !== "hook" &&
+    mode !== "context-engine" &&
+    mode !== "auto"
+  )
+    throw new Error("turnContextMode must be hook, context-engine, or auto");
   const scope = normalizeMemoryScope(config.scope);
 
   const senderPrefixPattern =
@@ -3762,6 +3807,7 @@ export function getPluginConfig(
       config.recallPromptPreamble.trim().length > 0
         ? config.recallPromptPreamble
         : undefined,
+    turnContextMode: mode ?? "hook",
     recallInjectionPosition:
       typeof config.recallInjectionPosition === "string" &&
       ["prepend", "append", "user"].includes(config.recallInjectionPosition)
@@ -3839,6 +3885,53 @@ function registerPlugin(api: OpenClawPluginApi) {
       "[Hindsight] Plugin loaded successfully (deferred heavy init to gateway start)",
     );
 
+    const position = pluginConfig.recallInjectionPosition ?? "user";
+    const usesContextEngine =
+      pluginConfig.turnContextMode !== "hook" && position === "user";
+    let unregisterContributor: (() => void) | undefined;
+    let disposed = false;
+    function registerContributor() {
+      if (!usesContextEngine || unregisterContributor || disposed) return;
+      const lifetime = new AbortController();
+      const unregister = getOrCreateTurnContextRegistry().register({
+        id: "hindsight-memory",
+        priority: 10,
+        prepareTurnContext(request) {
+          const { run } = request;
+          return prepareHindsightTurnContext(
+            request,
+            {
+              sessionKey: request.sessionKey ?? run?.sessionKey,
+              sessionId: request.sessionId,
+              agentId: request.agentId ?? run?.agentId,
+              runId: run?.runId,
+              modelId: request.modelId,
+              modelProviderId: request.modelProviderId,
+              trigger: run?.trigger,
+              channelId: run?.channelId ?? run?.chatId ?? run?.channel,
+              messageProvider: run?.messageProvider ?? run?.channel,
+              senderId: run?.senderId,
+              accountId: run?.accountId,
+              workspaceDir: request.workspaceDir ?? run?.workspaceDir,
+            },
+            {
+              budgetMs: request.budgetMs,
+              signal: AbortSignal.any([request.signal, lifetime.signal]),
+            },
+          );
+        },
+      });
+      unregisterContributor = () => {
+        unregister();
+        lifetime.abort();
+        unregisterContributor = undefined;
+      };
+    }
+    if (pluginConfig.turnContextMode !== "hook" && position !== "user")
+      log.info(
+        `Context Engine contributor disabled for recallInjectionPosition=${position}; using before_prompt_build`,
+      );
+
     // Register background service for cleanup
     // IMPORTANT: Heavy initialization (LLM detection, daemon start, API health checks)
     // happens in service.start() which is ONLY called on gateway start,
@@ -3848,6 +3941,9 @@ function registerPlugin(api: OpenClawPluginApi) {
     api.registerService({
       id: "hindsight-memory",
       async start() {
+        if (disposed) return;
+        activeServiceApi = api;
+        registerContributor();
         preServiceHookController.abort();
         serviceAbortController?.abort();
         inflightRecalls.clear();
@@ -4015,6 +4111,9 @@ function registerPlugin(api: OpenClawPluginApi) {
       },
 
       async stop() {
+        unregisterContributor?.();
+        if (activeServiceApi && activeServiceApi !== api) return;
+        activeServiceApi = undefined;
         try {
           serviceGeneration++;
           preServiceHookController.abort();
@@ -4161,30 +4260,57 @@ function registerPlugin(api: OpenClawPluginApi) {
 
     // Auto-recall: Inject relevant memories before agent processes the message
     // The SDK supplies prepared messages and the current request separately.
-    api.on("before_prompt_build", async (event, ctx) => {
+    async function prepareHindsightTurnContext(
+      event: {
+        prompt: string;
+        currentUserMessage?: string;
+        messages: readonly unknown[];
+      },
+      ctx: PluginHookAgentContext,
+      request?: Pick<TurnContextRequest, "budgetMs" | "signal">,
+    ): Promise<TurnContextContribution | null> {
       const hookStarted = performance.now();
-      const remainingHookBudgetMs = () => {
-        const settings =
-          api.config.plugins?.entries?.["hindsight-memory"]?.hooks;
-        const timeout =
-          settings?.timeouts?.before_prompt_build ??
-          settings?.timeoutMs ??
-          15_000;
-        return Math.floor(timeout - (performance.now() - hookStarted));
-      };
+      const settings = api.config.plugins?.entries?.["hindsight-memory"]?.hooks;
+      const configuredBudgetMs =
+        settings?.timeouts?.before_prompt_build ??
+        settings?.timeoutMs ??
+        15_000;
+      const budgetMs = Math.min(
+        request?.budgetMs ?? configuredBudgetMs,
+        configuredBudgetMs,
+      );
+      const remainingBudgetMs = () =>
+        Math.floor(budgetMs - (performance.now() - hookStarted));
+      const contribution = (
+        result?: PreparedRecall | null,
+      ): TurnContextContribution | null =>
+        result
+          ? {
+              ephemeralContext: result.contextMessage,
+              telemetry: {
+                status: "injected",
+                durationMs: Math.round(performance.now() - hookStarted),
+                chars: result.contextMessage.length,
+                itemsCount: result.itemsCount,
+              },
+            }
+          : null;
       const recallGeneration = serviceGeneration;
       const recallController =
         serviceAbortController ??
         (recallGeneration === 0 ? preServiceHookController : null);
+      if (!recallController) return null;
+      const signal = request
+        ? AbortSignal.any([recallController.signal, request.signal])
+        : recallController.signal;
       const isCurrentRecall = () =>
-        recallController !== null &&
         (serviceAbortController ?? preServiceHookController) ===
           recallController &&
         recallGeneration === serviceGeneration &&
-        !recallController.signal.aborted;
-      if (!recallController || !isCurrentRecall()) return;
+        !signal.aborted;
+      if (!isCurrentRecall()) return null;
       const assertCurrent = () => {
-        recallController.signal.throwIfAborted();
+        signal.throwIfAborted();
         ctx.hookInvocation?.assertActive();
         ctx.assertMemoryAudienceCurrent?.();
       };
@@ -4197,10 +4323,12 @@ function registerPlugin(api: OpenClawPluginApi) {
         resultCount?: number;
         reason?: "timeout" | "error" | "service_stopped" | "client_unavailable";
       }) => void = () => {};
+      const cancellationReason = () =>
+        signal.reason?.name === "TimeoutError" ? "timeout" : "service_stopped";
       const cancelStage = () =>
         finishStage({
           state: "cancelled",
-          reason: "service_stopped",
+          reason: cancellationReason(),
         });
       try {
         // Check if this is an inter-session / subagent completion internal event
@@ -4208,7 +4336,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           debug(
             `[Hindsight] Skipping recall: inter-session / internal subagent event (${ctx?.inputProvenance?.sourceTool ?? ctx?.inputProvenance?.kind ?? ctx?.trigger})`,
           );
-          return;
+          return null;
         }
 
         assertCurrent();
@@ -4217,7 +4345,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           debug(
             `[Hindsight] Skipping recall: scope.skipRecallSessions excludes session '${sessionKey ?? "<missing>"}'`,
           );
-          return;
+          return null;
         }
 
         const sessionKeyForCache = ctx?.sessionKey;
@@ -4229,7 +4357,7 @@ function registerPlugin(api: OpenClawPluginApi) {
             `[Hindsight] Skipping recall for session ${sessionKeyForCache}: ${formatIdentitySkipReason(skipTurnReason)}`,
           );
           logSkipOnce("recall", sessionKeyForCache, skipTurnReason);
-          return;
+          return null;
         }
 
         const {
@@ -4245,7 +4373,7 @@ function registerPlugin(api: OpenClawPluginApi) {
             `[Hindsight] Skipping recall for session ${sessionKeyForCache}: ${formatIdentitySkipReason(identitySkipReason)}`,
           );
           logSkipOnce("recall", sessionKeyForCache, identitySkipReason);
-          return;
+          return null;
         }
 
         const bankId = deriveBankId(resolvedCtxForRecall, pluginConfig);
@@ -4261,7 +4389,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           currentRequest === undefined ? event.prompt : undefined,
           1,
         );
-        if (!extracted || isEphemeralOperationalText(extracted)) return;
+        if (!extracted || isEphemeralOperationalText(extracted)) return null;
 
         // Progress is best-effort telemetry and shares one ID across stages.
         const hindsightMemoryRecallId = randomUUID();
@@ -4304,11 +4432,11 @@ function registerPlugin(api: OpenClawPluginApi) {
               : "below_min_trigger_chars",
             durationMs: 0,
           });
-          return;
+          return null;
         }
 
-        // A host retry can prepare a different message or use a different model
-        // within the same run. A summary is specific to both.
+        // Hook summaries retain their existing model-specific cache. CE reuses
+        // the prepared evidence for the same request across failover models.
         const runRecallCacheKey = ctx?.runId?.trim()
           ? JSON.stringify([
               ctx.runId.trim(),
@@ -4316,8 +4444,7 @@ function registerPlugin(api: OpenClawPluginApi) {
               ...(pluginConfig.summary?.enabled
                 ? [
                     createHash("sha256").update(extracted).digest("hex"),
-                    ctx.modelProviderId,
-                    ctx.modelId,
+                    ...(request ? [] : [ctx.modelProviderId, ctx.modelId]),
                   ]
                 : []),
             ])
@@ -4327,7 +4454,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           debug(
             `[Hindsight] Reusing cached recall result for runId ${ctx?.runId} (bank: ${bankId})`,
           );
-          return cachedRunResult ?? undefined;
+          return contribution(cachedRunResult);
         }
         const recallContextTurns = pluginConfig.recallContextTurns ?? 1;
         const recallRoles = pluginConfig.recallRoles ?? ["user", "assistant"];
@@ -4358,24 +4485,20 @@ function registerPlugin(api: OpenClawPluginApi) {
                 decisionRoles,
               );
             }
-            const remainingMs = remainingHookBudgetMs();
-            if (remainingMs <= 0) return;
+            const remainingMs = remainingBudgetMs();
+            if (remainingMs <= 0) return null;
             const decisionStarted = Date.now();
             const decisionDurationMs = () =>
               Math.max(0, Date.now() - decisionStarted);
             const cancelDecision = () =>
               emitHindsightMemoryEvent("decision", {
                 state: "cancelled",
-                reason: "service_stopped",
+                reason: cancellationReason(),
                 durationMs: decisionDurationMs(),
               });
             try {
               assertCurrent();
-              recallController.signal.addEventListener(
-                "abort",
-                cancelDecision,
-                { once: true },
-              );
+              signal.addEventListener("abort", cancelDecision, { once: true });
               emitHindsightMemoryEvent("decision", { state: "started" });
               assertCurrent();
               result = await evaluateRecallDecision(
@@ -4385,27 +4508,24 @@ function registerPlugin(api: OpenClawPluginApi) {
                 {
                   agentId,
                   timeoutMs: Math.min(decision.timeoutMs, remainingMs),
-                  signal: recallController.signal,
+                  signal,
                   assertCurrent,
                 },
               );
               assertCurrent();
             } catch {
-              return;
+              return null;
             } finally {
-              recallController.signal.removeEventListener(
-                "abort",
-                cancelDecision,
-              );
+              signal.removeEventListener("abort", cancelDecision);
             }
             durationMs = decisionDurationMs();
-            if (remainingHookBudgetMs() <= 0) {
+            if (remainingBudgetMs() <= 0) {
               emitHindsightMemoryEvent("decision", {
                 state: "cancelled",
                 reason: "timeout",
                 durationMs,
               });
-              return;
+              return null;
             }
           }
           if (result.status === "ok") {
@@ -4418,7 +4538,7 @@ function registerPlugin(api: OpenClawPluginApi) {
               threshold: decision.threshold,
               durationMs,
             });
-            if (belowThreshold) return;
+            if (belowThreshold) return null;
           } else {
             const fallbackAction =
               extracted.length < pluginConfig.minTriggerChars
@@ -4431,12 +4551,12 @@ function registerPlugin(api: OpenClawPluginApi) {
               fallbackAction,
               durationMs,
             });
-            if (fallbackAction === "skip") return;
+            if (fallbackAction === "skip") return null;
           }
           assertCurrent();
           // Another hook invocation for this run may have finished during Decision.
           if (runRecallCacheKey && recallResultByRunId.has(runRecallCacheKey)) {
-            return recallResultByRunId.get(runRecallCacheKey) ?? undefined;
+            return contribution(recallResultByRunId.get(runRecallCacheKey));
           }
         }
         debug(
@@ -4492,12 +4612,12 @@ function registerPlugin(api: OpenClawPluginApi) {
           });
         };
         emitHindsightMemoryEvent(stage, { state: "started" });
-        recallController?.signal.addEventListener("abort", cancelStage, {
+        signal.addEventListener("abort", cancelStage, {
           once: true,
         });
         if (!isCurrentRecall()) {
           cancelStage();
-          return;
+          return null;
         }
 
         // Wait for client to be ready
@@ -4510,21 +4630,29 @@ function registerPlugin(api: OpenClawPluginApi) {
           debug(
             "[Hindsight] Client global not available, skipping auto-recall",
           );
-          return;
+          return null;
         }
 
-        await clientGlobal.waitForReady();
+        if (request)
+          await waitForAbortableWork(clientGlobal.waitForReady(), signal);
+        else await clientGlobal.waitForReady();
         if (!isCurrentRecall()) {
           cancelStage();
-          return;
+          return null;
         }
 
         // Get client configured for this context's bank (async to handle mission setup)
-        const client =
-          await clientGlobal.getClientForContext(resolvedCtxForRecall);
+        const pendingClient =
+          clientGlobal.getClientForContext(resolvedCtxForRecall);
+        const client = request
+          ? await waitForAbortableWork<BankScopedClient | null>(
+              pendingClient,
+              signal,
+            )
+          : await pendingClient;
         if (!isCurrentRecall()) {
           cancelStage();
-          return;
+          return null;
         }
         if (!client) {
           finishStage({
@@ -4532,7 +4660,7 @@ function registerPlugin(api: OpenClawPluginApi) {
             reason: "client_unavailable",
           });
           debug("[Hindsight] Client not initialized, skipping auto-recall");
-          return;
+          return null;
         }
 
         if (!decision.enabled) {
@@ -4541,7 +4669,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           );
         }
 
-        // Recall with deduplication: reuse in-flight request for same bank
+        // Hook calls share a service lifetime. CE requests have independent cancellation.
         const normalizedPrompt = prompt
           .trim()
           .toLowerCase()
@@ -4551,7 +4679,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           .digest("hex")
           .slice(0, 16);
         const recallKey = `${bankId}::${queryHash}`;
-        const existing = inflightRecalls.get(recallKey);
+        const existing = request ? undefined : inflightRecalls.get(recallKey);
         let recallPromise: Promise<RecallResponse>;
         if (existing) {
           debug(`[Hindsight] Reusing in-flight recall for bank ${bankId}`);
@@ -4569,23 +4697,25 @@ function registerPlugin(api: OpenClawPluginApi) {
               minScores: pluginConfig.recallMinScores,
             },
             recallTimeoutMs,
-            recallController?.signal,
+            signal,
           );
-          inflightRecalls.set(recallKey, recallPromise);
-          void recallPromise
-            .catch(() => {})
-            .finally(() => {
-              // An old generation can settle after start() installed a successor.
-              if (inflightRecalls.get(recallKey) === recallPromise)
-                inflightRecalls.delete(recallKey);
-            });
+          if (!request) {
+            inflightRecalls.set(recallKey, recallPromise);
+            void recallPromise
+              .catch(() => {})
+              .finally(() => {
+                // An old generation can settle after start() installed a successor.
+                if (inflightRecalls.get(recallKey) === recallPromise)
+                  inflightRecalls.delete(recallKey);
+              });
+          }
         }
 
         const recallStart = pluginConfig.debugPerfTiming ? Date.now() : 0;
         const response = await recallPromise;
         if (!isCurrentRecall()) {
           cancelStage();
-          return;
+          return null;
         }
         const recallElapsedMs = pluginConfig.debugPerfTiming
           ? Date.now() - recallStart
@@ -4611,7 +4741,7 @@ function registerPlugin(api: OpenClawPluginApi) {
             );
           }
           debug("[Hindsight] No memories found for auto-recall");
-          return;
+          return null;
         }
 
         debug(
@@ -4635,9 +4765,9 @@ function registerPlugin(api: OpenClawPluginApi) {
           emitHindsightMemoryEvent(stage, { state: "started" });
           // The host expires the whole hook, including client setup and recall.
           // Reserve time to return raw evidence if the summary is late.
-          const remainingMs = remainingHookBudgetMs() - 250;
-          const deadline = AbortSignal.timeout(Math.max(0, remainingMs));
-          const signal = AbortSignal.any([recallController.signal, deadline]);
+          const remainingMs = Math.max(0, remainingBudgetMs() - 250);
+          const deadline = AbortSignal.timeout(remainingMs);
+          const summarySignal = AbortSignal.any([signal, deadline]);
           try {
             if (remainingMs <= 0)
               throw new DOMException("Hook budget exhausted", "TimeoutError");
@@ -4646,7 +4776,7 @@ function registerPlugin(api: OpenClawPluginApi) {
             memoriesFormatted = await waitForAbortableWork(
               import("./recall-summary.js").then(({ summarizeRecall }) => {
                 assertCurrent();
-                signal.throwIfAborted();
+                summarySignal.throwIfAborted();
                 return summarizeRecall({
                   api,
                   agentId,
@@ -4654,13 +4784,13 @@ function registerPlugin(api: OpenClawPluginApi) {
                   currentRun: ctx,
                   latestUserMessage: extracted,
                   results,
-                  signal,
+                  signal: summarySignal,
                 });
               }),
-              signal,
+              summarySignal,
             );
             assertCurrent();
-            signal.throwIfAborted();
+            summarySignal.throwIfAborted();
             hasSummary = memoriesFormatted !== null;
             finishStage({
               state: "completed",
@@ -4683,7 +4813,7 @@ function registerPlugin(api: OpenClawPluginApi) {
           if (memoriesFormatted === null) {
             if (runRecallCacheKey)
               setCappedMapValue(recallResultByRunId, runRecallCacheKey, null);
-            return;
+            return null;
           }
         } else {
           memoriesFormatted = formatMemories(results);
@@ -4717,24 +4847,10 @@ ${memoriesFormatted}
           );
         }
 
-        // Keep recalled memories outside the system prompt by default so the
-        // provider can reuse its stable prompt prefix across turns. Users who
-        // need system-level memory context can still opt into prepend or append.
-        const position = pluginConfig.recallInjectionPosition ?? "user";
-        const injectionResult: Exclude<CachedRecallPromptResult, null> =
-          position === "append"
-            ? { appendSystemContext: contextMessage }
-            : position === "user"
-              ? { prependContext: contextMessage }
-              : { prependSystemContext: contextMessage };
-        if (runRecallCacheKey) {
-          setCappedMapValue(
-            recallResultByRunId,
-            runRecallCacheKey,
-            injectionResult,
-          );
-        }
-        return injectionResult;
+        const prepared = { contextMessage, itemsCount: results.length };
+        if (runRecallCacheKey)
+          setCappedMapValue(recallResultByRunId, runRecallCacheKey, prepared);
+        return contribution(prepared);
       } catch (error) {
         if (!isCurrentRecall()) {
           cancelStage();
@@ -4769,10 +4885,36 @@ ${memoriesFormatted}
         } else {
           log.error("auto-recall error", error);
         }
-        return;
+        return null;
       } finally {
-        recallController?.signal.removeEventListener("abort", cancelStage);
+        signal.removeEventListener("abort", cancelStage);
       }
+    }
+
+    api.on("before_prompt_build", async (event, ctx) => {
+      if (usesContextEngine) {
+        const attempted = getOrCreateTurnContextRegistry().wasAttempted({
+          contributorId: "hindsight-memory",
+          runId: ctx?.runId,
+          sessionId: ctx?.sessionId,
+          sessionKey: ctx?.sessionKey,
+          promptHash: hashTurnPrompt(event.currentUserMessage ?? event.prompt),
+        });
+        if (attempted) return;
+        if (pluginConfig.turnContextMode === "context-engine") {
+          api.logger?.debug?.(
+            "Context Engine did not attempt recall; skipping before_prompt_build",
+          );
+          return;
+        }
+      }
+      const prepared = await prepareHindsightTurnContext(event, ctx);
+      const contextMessage = prepared?.ephemeralContext;
+      if (!contextMessage) return;
+      if (position === "append") return { appendSystemContext: contextMessage };
+      if (position === "prepend")
+        return { prependSystemContext: contextMessage };
+      return { prependContext: contextMessage };
     });
 
     // Shared retain path for `agent_end` (per-turn cadence) and `session_end`
@@ -4937,6 +5079,8 @@ ${memoriesFormatted}
 
         if (!force) {
           const lastUserMsg = [...messages].reverse().find(isUserTurnInitiator);
+          if (!lastUserMsg && messages.some(isOpenClawTurnContextMessage))
+            return;
           if (lastUserMsg && isInternalOrOperationalTurnMessage(lastUserMsg)) {
             debug(
               "[Hindsight Hook] Skipping retain: current turn is an internal / operational message",
@@ -5285,6 +5429,13 @@ ${memoriesFormatted}
       } catch (err) {
         log.warn(`knowledge tools registration failed: ${err}`);
       }
+    }
+    if (usesContextEngine) {
+      api.lifecycle?.onDispose?.(() => {
+        disposed = true;
+        unregisterContributor?.();
+      });
+      registerContributor();
     }
   } catch (error) {
     log.error("plugin loading error", error);

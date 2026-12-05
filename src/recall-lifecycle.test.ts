@@ -15,7 +15,12 @@ import type {
   DecisionOutcome,
   DecisionRuntimeV1,
 } from "openclaw/plugin-sdk/decisions";
-import plugin from "./index.js";
+import plugin, { formatMemories } from "./index.js";
+import {
+  getOrCreateTurnContextRegistry,
+  hashTurnPrompt,
+  type TurnContextRequest,
+} from "./turn-context-registry.js";
 import type {
   OpenClawPluginApi,
   PluginConfig,
@@ -185,6 +190,315 @@ describe("automatic recall service lifecycle", () => {
       .mockResolvedValue(memory as never);
   }
 
+  describe("Context Engine contributor", () => {
+    const sessionId = "context-session";
+    const registry = getOrCreateTurnContextRegistry();
+    const makeRequest = (
+      overrides: Partial<TurnContextRequest> = {},
+    ): TurnContextRequest => ({
+      assemblyId: "assembly",
+      sessionId,
+      prompt: event.currentUserMessage,
+      messages: [],
+      run: { ...ctx, capturedAtMs: Date.now() },
+      signal: new AbortController().signal,
+      budgetMs: 1000,
+      ...overrides,
+    });
+    async function configure(
+      turnContextMode: PluginConfig["turnContextMode"],
+      config: PluginConfig = {},
+    ) {
+      await service.stop();
+      registry.clearAttempts({ sessionId });
+      let dispose!: () => void;
+      const evaluate = vi
+        .fn()
+        .mockResolvedValue(
+          decisionAnswer({ type: "boolean", probabilityTrue: 1 }),
+        );
+      const info = vi.fn();
+      const debug = vi.fn();
+      api = {
+        ...api,
+        runtime: { decisions: { evaluate } },
+        lifecycle: {
+          onDispose: (callback: () => void) => {
+            dispose = callback;
+          },
+        },
+        logger: { ...api.logger, info, debug },
+        pluginConfig: {
+          ...api.pluginConfig,
+          logLevel: "debug",
+          decision: { enabled: true },
+          turnContextMode,
+          ...config,
+        },
+      } as OpenClawPluginApi;
+      plugin.register!(api);
+      await service.start();
+      const recall = vi
+        .spyOn(HindsightClient.prototype, "recall")
+        .mockResolvedValue(memory as never);
+      return { evaluate, recall, info, debug, dispose };
+    }
+    it("leaves the registry empty in hook mode", async () => {
+      await configure("hook");
+      expect(registry.list()).toEqual([]);
+      expect((await run())?.prependContext).toContain("A fixture observation");
+    });
+    it.each(["auto", "context-engine"] as const)(
+      "registers and cleans up on stop, restart and disposal in %s",
+      async (mode) => {
+        const { dispose } = await configure(mode);
+        expect(registry.list()).toMatchObject([
+          { id: "hindsight-memory", priority: 10 },
+        ]);
+        await service.stop();
+        expect(registry.list()).toEqual([]);
+        await service.start();
+        expect(registry.list()).toHaveLength(1);
+        dispose();
+        expect(registry.list()).toEqual([]);
+      },
+    );
+    it("keeps the new instance usable when a previous generation is disposed and stopped", async () => {
+      const old = await configure("auto");
+      const previousService = service;
+      plugin.register!({ ...api });
+      await service.start();
+      const [current] = registry.list();
+      old.dispose();
+      await previousService.stop();
+      expect(registry.list()).toEqual([current]);
+      expect(
+        (await current.prepareTurnContext(makeRequest()))?.ephemeralContext,
+      ).toContain("A fixture observation");
+    });
+    it.each(["auto", "context-engine"] as const)(
+      "keeps system-position recall on the hook in %s mode",
+      async (mode) => {
+        for (const position of ["prepend", "append"] as const) {
+          const { info } = await configure(mode, {
+            recallInjectionPosition: position,
+          });
+          expect(registry.list()).toEqual([]);
+          expect(info.mock.calls.flat().join(" ")).toContain(
+            "recallInjectionPosition=" + position,
+          );
+          expect(await run()).toEqual({
+            [position + "SystemContext"]: expect.stringContaining(
+              "A fixture observation",
+            ),
+          });
+        }
+      },
+    );
+    it.each(["auto", "context-engine"] as const)(
+      "suppresses all hook work for every CE attempt outcome in %s",
+      async (mode) => {
+        const { evaluate, recall, debug } = await configure(mode);
+        for (const status of [
+          "injected",
+          "skipped",
+          "timeout",
+          "error",
+        ] as const) {
+          registry.clearAttempts({ sessionId });
+          registry.markAttempted({
+            contributorId: "hindsight-memory",
+            sessionId,
+            record: {
+              assemblyId: "assembly",
+              attemptedAtMs: Date.now(),
+              promptHash: hashTurnPrompt(event.currentUserMessage),
+              status,
+            },
+          });
+          expect(
+            await hooks.get("before_prompt_build")!(
+              { ...event, prompt: "different projected prompt" },
+              { ...ctx, sessionId },
+            ),
+          ).toBeUndefined();
+        }
+        expect(evaluate).not.toHaveBeenCalled();
+        expect(recall).not.toHaveBeenCalled();
+        expect(emit).not.toHaveBeenCalled();
+        registry.clearAttempts({ sessionId });
+        const result = await run();
+        if (mode === "auto") {
+          expect(result?.prependContext).toContain("A fixture observation");
+          expect(evaluate).toHaveBeenCalledTimes(1);
+          expect(recall).toHaveBeenCalledTimes(1);
+        } else {
+          expect(result).toBeUndefined();
+          expect(evaluate).not.toHaveBeenCalled();
+          expect(recall).not.toHaveBeenCalled();
+          expect(emit).not.toHaveBeenCalled();
+          expect(debug).toHaveBeenCalledWith(
+            expect.stringContaining("Context Engine did not attempt recall"),
+          );
+        }
+      },
+    );
+    it("prepares the same block and correlated stages as the hook and reuses it across failover", async () => {
+      const { evaluate, recall } = await configure("auto", {
+        summary: { enabled: true },
+      });
+      summarize.mockResolvedValue("Documented answer [memory:fixture]");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        const [contributor] = registry.list();
+        const request = makeRequest({
+          modelProviderId: "p",
+          modelId: "candidate1",
+        });
+        const result = await contributor.prepareTurnContext(request);
+        const block = result?.ephemeralContext;
+        expect(block).toMatch(
+          /^<hindsight_memory_plugin>[\s\S]*Documented answer \[memory:fixture\][\s\S]*<\/hindsight_memory_plugin>$/,
+        );
+        expect(result?.telemetry).toEqual({
+          status: "injected",
+          durationMs: expect.any(Number),
+          chars: block!.length,
+          itemsCount: 1,
+        });
+        const stages = emit.mock.calls.map(([e]) => [
+          e.data.kind,
+          e.data.state,
+        ]);
+        expect(stages).toEqual(
+          ["decision", "recall", "summary"].flatMap((stage) =>
+            ["started", "completed"].map((state) => [
+              "hindsight-memory." + stage,
+              state,
+            ]),
+          ),
+        );
+        expect(
+          emit.mock.calls.every(
+            ([e]) =>
+              e.runId === ctx.runId && e.stream === "plugin:hindsight-memory",
+          ),
+        ).toBe(true);
+        expect(
+          new Set(emit.mock.calls.map(([e]) => e.data.recallId)).size,
+        ).toBe(1);
+        expect(
+          (
+            await contributor.prepareTurnContext({
+              ...request,
+              modelId: "candidate2",
+            })
+          )?.ephemeralContext,
+        ).toBe(block);
+        expect(evaluate).toHaveBeenCalledTimes(1);
+        expect(recall).toHaveBeenCalledTimes(1);
+        expect(summarize).toHaveBeenCalledTimes(1);
+        expect(emit).toHaveBeenCalledTimes(6);
+        expect(
+          (
+            await hooks.get("before_prompt_build")!(event, {
+              ...ctx,
+              runId: "standalone-hook",
+            })
+          )?.prependContext,
+        ).toBe(block);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it("maps the run metadata and request overrides, and works without run metadata", async () => {
+      await configure("auto", { summary: { enabled: true } });
+      summarize.mockResolvedValue("Evidence");
+      const [contributor] = registry.list();
+      const request = makeRequest({
+        agentId: "main",
+        workspaceDir: "/chosen",
+        modelId: "model",
+        modelProviderId: "provider",
+        run: {
+          capturedAtMs: 1,
+          runId: "r",
+          sessionKey: ctx.sessionKey,
+          agentId: "fallback",
+          workspaceDir: "/fallback",
+          channel: "telegram",
+          chatId: ctx.channelId,
+          senderId: ctx.senderId,
+          trigger: "user",
+          accountId: "account",
+        },
+      });
+      expect(
+        (await contributor.prepareTurnContext(request))?.ephemeralContext,
+      ).toContain("Evidence");
+      expect(summarize.mock.calls[0][0].currentRun).toMatchObject({
+        agentId: "main",
+        sessionId,
+        sessionKey: ctx.sessionKey,
+        runId: "r",
+        workspaceDir: "/chosen",
+        modelId: "model",
+        modelProviderId: "provider",
+        trigger: "user",
+        channelId: ctx.channelId,
+        messageProvider: "telegram",
+        senderId: ctx.senderId,
+        accountId: "account",
+      });
+      emit.mockClear();
+      expect(
+        (
+          await contributor.prepareTurnContext(
+            makeRequest({
+              agentId: "main",
+              sessionKey: "agent:main:main",
+              run: undefined,
+            }),
+          )
+        )?.ephemeralContext,
+      ).toContain("Evidence");
+      expect(emit).not.toHaveBeenCalled();
+    });
+    it("returns raw evidence at the inner deadline while the 400ms CE signal is still live", async () => {
+      await configure("auto", { summary: { enabled: true } });
+      summarize.mockImplementation(() => new Promise(() => {}));
+      const signal = AbortSignal.timeout(400);
+      const result = await registry
+        .list()[0]
+        .prepareTurnContext(makeRequest({ signal, budgetMs: 400 }));
+      expect(signal.aborted).toBe(false);
+      expect(summarize.mock.calls[0][0].signal.aborted).toBe(true);
+      expect(result?.ephemeralContext).toContain(
+        formatMemories(memory.results),
+      );
+      expect(emit.mock.calls.at(-1)?.[0].data).toMatchObject({
+        state: "failed",
+        reason: "timeout",
+      });
+    });
+    it("suppresses raw fallback when the outer request is cancelled during summary", async () => {
+      await configure("auto", { summary: { enabled: true } });
+      const outer = new AbortController();
+      const started = deferred<void>();
+      summarize.mockImplementation(() => {
+        started.resolve();
+        return new Promise(() => {});
+      });
+      const pending = registry
+        .list()[0]
+        .prepareTurnContext(makeRequest({ signal: outer.signal }));
+      await started.promise;
+      outer.abort();
+      expect(await pending).toBeNull();
+      expect(summarize.mock.calls[0][0].signal.aborted).toBe(true);
+      expect(emit.mock.calls.at(-1)?.[0].data.state).toBe("cancelled");
+    });
+  });
   function runDecisionTurn(
     text: string,
     messages: unknown[] = [],
