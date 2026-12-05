@@ -88,9 +88,16 @@ function createMockApi(
     config: {},
     pluginConfig: {
       ...pluginConfig,
-      bankIdPrefix: `${RUN_PREFIX}-${handles.length}`,
-      retainQueuePath: join(queueDir, "retain.jsonl"),
-      hindsightApiToken: process.env.HINDSIGHT_API_TOKEN,
+      retain: {
+        ...pluginConfig.retain,
+        queue: {
+          ...pluginConfig.retain?.queue,
+          path: join(queueDir, "retain.jsonl"),
+        },
+      },
+      ...(process.env.HINDSIGHT_API_TOKEN
+        ? { apiKey: process.env.HINDSIGHT_API_TOKEN }
+        : {}),
     } as PluginConfig,
     logger: {
       info: (msg: string) => console.log(msg),
@@ -196,17 +203,15 @@ beforeAll(async () => {
 
   // Memory extraction uses the model configured on the test server.
   const handle = createMockApi({
-    hindsightApiUrl: HINDSIGHT_API_URL,
-    dynamicBankId: true,
-    scope: {
-      skipRecallSessions: ["agent:*:slack:**"],
-      skipRetainSessions: ["agent:*:slack:**"],
+    baseUrl: HINDSIGHT_API_URL,
+    bank: { dynamic: true },
+    recall: {
+      skipSessions: ["agent:*:slack:**"],
+      contextTurns: 3,
+      maxQueryChars: 180,
+      roles: ["user"],
     },
-    retainEveryNTurns: 1, // retain every turn so individual tests aren't affected by chunking
-    recallContextTurns: 3,
-    recallMaxQueryChars: 180,
-    recallRoles: ["user"],
-    // No bankMission — keeps init lean
+    retain: { skipSessions: ["agent:*:slack:**"], everyNTurns: 1 },
   });
   triggerHook = handle.trigger;
 
@@ -232,7 +237,6 @@ afterAll(async () => {
   vi.restoreAllMocks();
   for (const handle of handles.toReversed()) await handle.stopServices();
   for (const dir of queueDirs) rmSync(dir, { recursive: true, force: true });
-  console.info(`[Hooks Integration] Bank prefix: ${RUN_PREFIX}`);
 }, 15_000);
 
 afterEach(() => {
@@ -597,7 +601,7 @@ describe("agent_end hook", () => {
 
     expect(retainSpy).toHaveBeenCalledOnce();
     // HindsightClient.retain signature: (bankId, content, options?)
-    // Default retainFormat is 'json' with Anthropic-shaped typed blocks.
+    // Retention uses JSON with Anthropic-shaped typed blocks.
     const [, content] = retainSpy.mock.calls[0];
     const parsed = JSON.parse(content);
     // Routing metadata is no longer prepended as a system message in the
@@ -814,7 +818,7 @@ describe("agent_end hook", () => {
     const [, content, options] = retainSpy.mock.calls[0];
 
     // Only the last turn (from last user message onwards) is retained.
-    // Default retainFormat is 'json' with Anthropic-shaped typed blocks.
+    // Retention uses JSON with Anthropic-shaped typed blocks.
     const parsed = JSON.parse(content);
     expect(parsed).toEqual([
       {
@@ -844,11 +848,13 @@ describe("session_end hook (#1726)", () => {
     await handles[0].stopServices();
     const mod = await import("../src/index.js");
     const handle = createMockApi({
-      hindsightApiUrl: HINDSIGHT_API_URL,
-      dynamicBankId: true,
-      retainEveryNTurns: 5,
-      retainOverlapTurns: 0,
-      retainQueueFlushIntervalMs: 1000,
+      baseUrl: HINDSIGHT_API_URL,
+      bank: { dynamic: true },
+      retain: {
+        everyNTurns: 5,
+        overlapTurns: 0,
+        queue: { flushIntervalMs: 1000 },
+      },
     });
     triggerSessionEnd = handle.trigger;
     mod.default.register!(handle.api);

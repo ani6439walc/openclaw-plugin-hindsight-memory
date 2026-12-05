@@ -16,7 +16,7 @@ function loadPackageVersion(): string {
 }
 
 const USER_AGENT = `openclaw-plugin-hindsight-memory/${loadPackageVersion()}`;
-import { DEFAULT_RETAIN_CONTEXT, detectExternalApi } from "./index.js";
+import { parsePluginConfig, resolveApiUrl } from "./index.js";
 import type { BankStats, PluginConfig } from "./types.js";
 import {
   buildBackfillPlan,
@@ -24,7 +24,6 @@ import {
   defaultCheckpointPath,
   defaultOpenClawRoot,
   loadCheckpoint,
-  withBackfillConfigDefaults,
   BackfillPlanError,
   saveCheckpoint,
   type BackfillCheckpoint,
@@ -72,7 +71,6 @@ interface BankRuntime {
   bankId: string;
   touchedEntryKeys: string[];
   initialFailedOperations: number;
-  missionApplied: boolean;
 }
 
 function usage(): string {
@@ -221,7 +219,11 @@ async function resolveBackfillSecretField(
 ): Promise<string | undefined> {
   const rawValue = (pluginConfig as Record<string, unknown>)[field];
   if (rawValue === undefined || rawValue === null) {
-    return undefined;
+    return mergeOpenClawRootDotEnv(
+      options.openclawRoot,
+      options.env ?? process.env,
+      ["HINDSIGHT_API_TOKEN"],
+    ).HINDSIGHT_API_TOKEN;
   }
   if (typeof rawValue === "string") {
     return rawValue || undefined;
@@ -348,15 +350,10 @@ export async function createBackfillRuntime(
   options: BackfillRuntimeSecretOptions = {},
 ): Promise<BackfillRuntime> {
   const apiUrl =
-    explicitApiUrl?.trim() ||
-    detectExternalApi(pluginConfig, options.env).apiUrl;
+    explicitApiUrl?.trim() || resolveApiUrl(pluginConfig.baseUrl, options.env);
   const apiToken =
     explicitApiToken ||
-    (await resolveBackfillSecretField(
-      pluginConfig,
-      "hindsightApiToken",
-      options,
-    ));
+    (await resolveBackfillSecretField(pluginConfig, "apiKey", options));
   return { apiUrl, apiToken };
 }
 
@@ -480,7 +477,7 @@ async function runBackfill(
   sourceReader: BackfillSourceReader,
 ): Promise<void> {
   const prepared = await sourceReader.prepare();
-  const pluginConfig = withBackfillConfigDefaults(prepared.pluginConfig);
+  const pluginConfig = parsePluginConfig(prepared.pluginConfig);
   const backfillOptions: BackfillCliOptions = {
     openclawRoot: args.openclawRoot,
     includeArchive: args.includeArchive,
@@ -571,7 +568,6 @@ async function runBackfill(
               checkpointEntry.bankId,
             )
           )?.failed_operations ?? 0,
-        missionApplied: false,
       };
       bankRuntimes.set(checkpointEntry.bankId, bankRuntime);
     }
@@ -592,15 +588,8 @@ async function runBackfill(
               entry.bankId,
             )
           )?.failed_operations ?? 0,
-        missionApplied: false,
       };
       bankRuntimes.set(entry.bankId, bankRuntime);
-    }
-
-    if (!bankRuntime.missionApplied && pluginConfig.bankMission) {
-      await client.createBank(entry.bankId, {
-        reflectMission: pluginConfig.bankMission,
-      });
     }
 
     if (
@@ -634,7 +623,7 @@ async function runBackfill(
       }
       await client.retain(entry.bankId, entry.transcript, {
         documentId: entry.documentId,
-        context: pluginConfig.retainContext || DEFAULT_RETAIN_CONTEXT,
+        context: pluginConfig.retain.context,
         metadata,
         async: true,
       });
@@ -647,12 +636,6 @@ async function runBackfill(
         updatedAt: new Date().toISOString(),
       };
       bankRuntime.touchedEntryKeys.push(checkpointKey(entry));
-      if (!bankRuntime.missionApplied && pluginConfig.bankMission) {
-        await client.createBank(entry.bankId, {
-          reflectMission: pluginConfig.bankMission,
-        });
-        bankRuntime.missionApplied = true;
-      }
       saveCheckpoint(args.checkpointPath, checkpoint);
       console.log(
         `${entry.agentId}\t${entry.bankId}\t${entry.sessionId}\tenqueued`,

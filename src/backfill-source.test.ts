@@ -332,13 +332,11 @@ describe("backfill source reader transport", () => {
       child as unknown as ReturnType<typeof fork>,
     );
     const reader = createBackfillSourceReader("/synthetic/root");
-    expect(await reader.resolveSecret?.("hindsightApiToken")).toBe(
-      "resolved-ipc-token",
-    );
+    expect(await reader.resolveSecret?.("apiKey")).toBe("resolved-ipc-token");
     await reader.close();
     expect(sent[0]).toMatchObject({
       operation: "resolve-secret",
-      field: "hindsightApiToken",
+      field: "apiKey",
     });
   });
 });

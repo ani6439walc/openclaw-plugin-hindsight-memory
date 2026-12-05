@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { buildBackfillPlan } from "./backfill-lib.js";
 
 const roots: string[] = [];
-const config = { dynamicBankId: false, bankId: "test-bank" };
+const config = { bank: { dynamic: false, id: "test-bank" } };
 const alice = { id: "alice-id", name: "Alice", username: "alice" };
 const bob = { id: "bob-id", name: "Bob", username: "bob" };
 
@@ -239,7 +239,7 @@ describe("SQLite-aware backfill planning", () => {
       ],
     );
     const plan = await buildBackfillPlan(
-      { ...config, retainToolCalls: false },
+      { retain: { toolCalls: false }, ...config },
       options(root()),
       host,
     );

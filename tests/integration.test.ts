@@ -24,8 +24,9 @@ const bankIds: string[] = [];
 // Helpers
 // ---------------------------------------------------------------------------
 
-function randomBankId(): string {
+async function createTestBank(client: HindsightClient): Promise<string> {
   const id = `${RUN_PREFIX}_http_${bankIds.length + 1}`;
+  await client.createBank(id);
   bankIds.push(id);
   return id;
 }
@@ -72,12 +73,14 @@ describe("openclaw integration — HTTP mode", () => {
   });
 
   it("should retain a conversation", async () => {
-    const bankId = randomBankId();
+    const bankId = await createTestBank(client);
 
     const response = await client.retain(
       bankId,
-      "[role: user]\nMy name is Alice and I love hiking.\n[user:end]\n\n" +
-        "[role: assistant]\nNice to meet you, Alice!\n[assistant:end]",
+      JSON.stringify([
+        { role: "user", content: "My name is Alice and I love hiking." },
+        { role: "assistant", content: "Nice to meet you, Alice!" },
+      ]),
       {
         documentId: "http-retain-test-1",
         metadata: { channel_type: "slack", sender_id: "U001" },
@@ -89,11 +92,13 @@ describe("openclaw integration — HTTP mode", () => {
   });
 
   it("should retain with auto-generated document id", async () => {
-    const bankId = randomBankId();
+    const bankId = await createTestBank(client);
 
     const response = await client.retain(
       bankId,
-      "[role: user]\nI work at TechCorp as a software engineer.\n[user:end]",
+      JSON.stringify([
+        { role: "user", content: "I work at TechCorp as a software engineer." },
+      ]),
       { async: true },
     );
 
@@ -101,8 +106,7 @@ describe("openclaw integration — HTTP mode", () => {
   });
 
   it("should recall from an empty bank without error", async () => {
-    const bankId = randomBankId();
-    await client.createBank(bankId);
+    const bankId = await createTestBank(client);
     const response = await client.recall(bankId, "What do I like?", {
       maxTokens: 512,
     });
@@ -110,25 +114,18 @@ describe("openclaw integration — HTTP mode", () => {
     expect(Array.isArray(response.results)).toBe(true);
   });
 
-  it("should set bank mission via createBank after retain creates the bank", async () => {
-    const bankId = randomBankId();
-    await client.retain(bankId, "[role: user]\nHello\n[user:end]", {
-      async: true,
-    });
-    await expect(
-      client.createBank(bankId, {
-        reflectMission: "You are a helpful AI assistant.",
-      }),
-    ).resolves.toBeDefined();
-  });
-
   it("should retain and then recall relevant memories", async () => {
-    const bankId = randomBankId();
+    const bankId = await createTestBank(client);
 
     await client.retain(
       bankId,
-      "[role: user]\nMy favorite programming language is Python.\n[user:end]\n\n" +
-        "[role: assistant]\nPython is a great choice!\n[assistant:end]",
+      JSON.stringify([
+        {
+          role: "user",
+          content: "My favorite programming language is Python.",
+        },
+        { role: "assistant", content: "Python is a great choice!" },
+      ]),
       { documentId: `session-${Date.now()}`, async: false },
     );
 
@@ -147,8 +144,7 @@ describe("openclaw integration — HTTP mode", () => {
   });
 
   it("should use custom maxTokens in recall request", async () => {
-    const bankId = randomBankId();
-    await client.createBank(bankId);
+    const bankId = await createTestBank(client);
     const response = await client.recall(bankId, "anything", {
       maxTokens: 256,
     });
@@ -157,12 +153,14 @@ describe("openclaw integration — HTTP mode", () => {
   });
 
   it("should map recall results to the RecallResult shape", async () => {
-    const bankId = randomBankId();
+    const bankId = await createTestBank(client);
 
     await client.retain(
       bankId,
-      "[role: user]\nI enjoy reading science fiction books.\n[user:end]\n\n" +
-        "[role: assistant]\nSounds like a great hobby!\n[assistant:end]",
+      JSON.stringify([
+        { role: "user", content: "I enjoy reading science fiction books." },
+        { role: "assistant", content: "Sounds like a great hobby!" },
+      ]),
       { documentId: "mapping-test", async: false },
     );
 

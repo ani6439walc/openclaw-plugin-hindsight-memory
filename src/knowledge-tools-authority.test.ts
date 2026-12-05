@@ -1,8 +1,6 @@
-import { mkdtempSync, rmSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
+  PluginConfig,
   OpenClawPluginApi,
   OpenClawPluginToolContext,
   OpenClawPluginToolFactory,
@@ -106,17 +104,16 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
   });
 
   function registerPluginWithConfig(
-    pluginConfig: Record<string, unknown> = {},
+    pluginConfig: PluginConfig = {},
   ): RegisteredDescriptor {
     const api: Partial<OpenClawPluginApi> = {
       config: {},
       pluginConfig: {
-        hindsightApiUrl: "https://hindsight.authority.test",
-        hindsightApiToken: "secret-token",
-        dynamicBankGranularity: ["user"],
-        bankIdPrefix: "auth_test",
-        logLevel: "off",
+        baseUrl: "https://hindsight.authority.test",
+        apiKey: "secret-token",
+        logging: { level: "off" },
         ...pluginConfig,
+        bank: { granularity: ["user"], ...pluginConfig.bank },
       },
       registerService(svc: unknown) {
         registeredService = svc as {
@@ -179,12 +176,12 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
   it("discovers tools without a URL and rejects service, lazy client and tool initialization before HTTP", async () => {
     vi.stubEnv("HINDSIGHT_API_URL", " ");
     const descriptor = registerPluginWithConfig({
-      hindsightApiUrl: " ",
-      dynamicBankId: false,
+      baseUrl: " ",
+      bank: { dynamic: false },
     });
     const tools = descriptor.create({ assertInvocationCurrent() {} });
     expect(tools.map((t) => t.name)).toEqual(registeredMeta?.names);
-    const message = /hindsightApiUrl or set HINDSIGHT_API_URL/;
+    const message = /baseUrl or set HINDSIGHT_API_URL/;
     await expect(
       (globalThis as any).__hindsightClient.waitForReady(),
     ).rejects.toThrow(message);
@@ -202,8 +199,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
 
   it("reads an exact cited unit in the authorized bank and rejects ambiguous inputs", async () => {
     const descriptor = registerPluginWithConfig({
-      dynamicBankId: false,
-      bankId: "readback",
+      bank: { dynamic: false, id: "readback" },
     });
     const recall = descriptor
       .create({
@@ -219,9 +215,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       })
       .find((t) => t.name === "memory_recall")!;
     const result = await recall.execute("read", { memory_id: "unit-123" });
-    expect(lastFetchUrl()).toMatch(
-      /\/banks\/auth_test-readback\/memories\/unit-123$/,
-    );
+    expect(lastFetchUrl()).toMatch(/\/banks\/readback\/memories\/unit-123$/);
     expect(result.details).toMatchObject({ ok: true });
     const count = fetchMock.mock.calls.length;
     await expect(
@@ -234,16 +228,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
   });
 
   it("rejects pre-revoked invocation or memory-audience guards with zero SDK or HTTP calls", async () => {
-    const createBankSpy = vi.spyOn(HindsightClient.prototype, "createBank");
-    const updateBankSpy = vi.spyOn(
-      HindsightClient.prototype,
-      "updateBankConfig",
-    );
-
-    const descriptor = registerPluginWithConfig({
-      bankMission: "Mission A",
-      enableAutoConsolidation: true,
-    });
+    const descriptor = registerPluginWithConfig();
 
     const sessionKey = "agent:main:discord:channel:ops";
     const revokedInvocationTools = descriptor.create({
@@ -294,108 +279,8 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       pageTool.execute("call-2", { action: "list" }),
     ).rejects.toThrow("memory audience revoked before dispatch");
 
-    expect(createBankSpy).not.toHaveBeenCalled();
-    expect(updateBankSpy).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
-
-  it.each(["invocation", "audience"] as const)(
-    "aborts bank initialization in flight when %s authority is revoked and makes no downstream SDK calls",
-    async (revokedGuard) => {
-      const createBankStarted = createDeferred<void>();
-      const releaseCreateBank = createDeferred<void>();
-
-      const createBankSpy = vi
-        .spyOn(HindsightClient.prototype, "createBank")
-        .mockImplementation(async () => {
-          createBankStarted.resolve();
-          await releaseCreateBank.promise;
-          return {} as never;
-        });
-      const updateBankSpy = vi
-        .spyOn(HindsightClient.prototype, "updateBankConfig")
-        .mockResolvedValue({} as never);
-
-      const descriptor = registerPluginWithConfig({
-        bankMission: "Apply mission defaults",
-        enableAutoConsolidation: true,
-      });
-
-      let isRevoked = false;
-      const sessionKey = `agent:main:discord:channel:init-${revokedGuard}`;
-      const tools = descriptor.create({
-        agentId: "main",
-        sessionKey,
-        requesterSenderId: `user-${revokedGuard}`,
-        messageChannel: "discord",
-        nativeChannelId: `init-${revokedGuard}`,
-        memoryAudience: {
-          kind: "conversation",
-          agentId: "main",
-          sessionKey,
-          sessionId: `sess-${revokedGuard}`,
-        },
-        assertInvocationCurrent() {
-          if (isRevoked && revokedGuard === "invocation") {
-            throw new Error("invocation superseded during init");
-          }
-        },
-        assertMemoryAudienceCurrent() {
-          if (isRevoked && revokedGuard === "audience") {
-            throw new Error("memory audience superseded during init");
-          }
-        },
-      });
-
-      const recallTool = tools.find((t) => t.name === "memory_recall")!;
-      const pendingExecution = recallTool.execute("init-race", {
-        query: "project roadmap",
-      });
-
-      await createBankStarted.promise;
-      isRevoked = true;
-      releaseCreateBank.resolve();
-
-      await expect(pendingExecution).rejects.toThrow(
-        revokedGuard === "invocation"
-          ? "invocation superseded during init"
-          : "memory audience superseded during init",
-      );
-
-      expect(createBankSpy).toHaveBeenCalledTimes(1);
-      expect(updateBankSpy).not.toHaveBeenCalled();
-      expect(fetchMock).not.toHaveBeenCalled();
-
-      // Because initialization did not complete under valid authority, a fresh
-      // authorized call for the same bank must still apply bank defaults.
-      createBankSpy.mockResolvedValue({} as never);
-      const freshTools = descriptor.create({
-        agentId: "main",
-        sessionKey,
-        requesterSenderId: `user-${revokedGuard}`,
-        messageChannel: "discord",
-        nativeChannelId: `init-${revokedGuard}`,
-        memoryAudience: {
-          kind: "conversation",
-          agentId: "main",
-          sessionKey,
-          sessionId: `sess-${revokedGuard}`,
-        },
-        assertInvocationCurrent() {},
-        assertMemoryAudienceCurrent() {},
-      });
-      await freshTools
-        .find((t) => t.name === "memory_recall")!
-        .execute("fresh-call", { query: "project roadmap" });
-
-      expect(createBankSpy).toHaveBeenCalledTimes(2);
-      expect(updateBankSpy).toHaveBeenCalledTimes(1);
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(lastFetchUrl()).toContain(
-        `/v1/default/banks/auth_test-user-${revokedGuard}/memories/recall`,
-      );
-    },
-  );
 
   it("withholds memory_recall and knowledge_page results when authority is revoked while a read is in flight", async () => {
     const recallStarted = createDeferred<void>();
@@ -531,7 +416,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
 
   it("routes valid owner-private, conversation, and conversation-subagent audiences across all 4 knowledge tools", async () => {
     const descriptor = registerPluginWithConfig({
-      dynamicBankGranularity: ["agent", "user"],
+      bank: { granularity: ["agent", "user"] },
     });
 
     // 1. owner-private audience
@@ -546,9 +431,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       assertMemoryAudienceCurrent() {},
     });
 
-    const expectedOwnerEncoded = encodeURIComponent(
-      "auth_test-main::agent-user%3Amain",
-    );
+    const expectedOwnerEncoded = encodeURIComponent("main::agent-user%3Amain");
 
     await ownerTools
       .find((t) => t.name === "memory_recall")!
@@ -579,9 +462,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       assertMemoryAudienceCurrent() {},
     });
 
-    const expectedSubagentEncoded = encodeURIComponent(
-      "auth_test-main::554433",
-    );
+    const expectedSubagentEncoded = encodeURIComponent("main::554433");
 
     await subagentTools
       .find((t) => t.name === "memory_store")!
@@ -604,7 +485,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
   it("blocks session dynamic bank routing when memoryAudience is absent, while allowing static bank, agentBankMap, and valid non-session calls", async () => {
     // 1. Dynamic session turn missing memoryAudience -> rejected with zero SDK/HTTP calls
     const dynamicDescriptor = registerPluginWithConfig({
-      agentBankMap: { mapped_agent: "explicit-team-bank" },
+      bank: { agentMap: { mapped_agent: "explicit-team-bank" } },
     });
     const unverifiedSessionTools = dynamicDescriptor.create({
       agentId: "main",
@@ -649,13 +530,12 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       .find((t) => t.name === "memory_recall")!
       .execute("non-session-1", { query: "operator notes" });
     expect(lastFetchUrl()).toContain(
-      "/v1/default/banks/auth_test-cli-operator-7/memories/recall",
+      "/v1/default/banks/cli-operator-7/memories/recall",
     );
 
     // 4. Deliberate static bank policy (dynamicBankId: false) -> allowed without memoryAudience
     const staticDescriptor = registerPluginWithConfig({
-      dynamicBankId: false,
-      bankId: "org-static",
+      bank: { dynamic: false, id: "org-static" },
     });
     const staticTools = staticDescriptor.create({
       agentId: "main",
@@ -666,7 +546,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       .find((t) => t.name === "memory_recall")!
       .execute("static-1", { query: "org handbook" });
     expect(lastFetchUrl()).toContain(
-      "/v1/default/banks/auth_test-org-static/memories/recall",
+      "/v1/default/banks/org-static/memories/recall",
     );
   });
 
@@ -838,141 +718,6 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       ).rejects.toThrow(expectedMessage);
       expect(deleteSpy).toHaveBeenCalledTimes(1);
       expect(fetchMock).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each(["invocation", "audience"] as const)(
-    "blocks bank-defaults HTTP dispatches during async request preparation even when service.start() shared client is active (%s)",
-    async (revokedGuard) => {
-      const tempDir = mkdtempSync(join(tmpdir(), "hindsight-tool-auth-svc-"));
-      try {
-        const descriptor = registerPluginWithConfig({
-          bankMission: "Mission Guard",
-          enableAutoConsolidation: true,
-          retainQueuePath: join(tempDir, "queue.jsonl"),
-        });
-
-        await registeredService?.start?.({
-          config: {},
-          stateDir: tempDir,
-          logger: { info() {}, warn() {}, error() {} },
-        });
-        fetchMock.mockClear();
-
-        const sessionKey = `agent:main:discord:channel:svc-${revokedGuard}`;
-        const expectedMessage =
-          revokedGuard === "invocation"
-            ? "invocation revoked during active-service bank defaults prep"
-            : "audience revoked during active-service bank defaults prep";
-
-        // Phase A: Revoke during `createBank` async request preparation -> zero HTTP calls
-        let createRevoked = false;
-        const origCreateBank = HindsightClient.prototype.createBank;
-        const createBankSpy = vi
-          .spyOn(HindsightClient.prototype, "createBank")
-          .mockImplementation(function (
-            this: InstanceType<typeof HindsightClient>,
-            ...args
-          ) {
-            queueMicrotask(() => {
-              createRevoked = true;
-            });
-            return origCreateBank.apply(this, args);
-          });
-
-        const toolsA = descriptor.create({
-          agentId: "main",
-          sessionKey,
-          requesterSenderId: `svc-user-${revokedGuard}`,
-          messageChannel: "discord",
-          nativeChannelId: `svc-${revokedGuard}`,
-          memoryAudience: {
-            kind: "conversation",
-            agentId: "main",
-            sessionKey,
-            sessionId: `sess-svc-${revokedGuard}`,
-          },
-          assertInvocationCurrent() {
-            if (createRevoked && revokedGuard === "invocation") {
-              throw new Error(expectedMessage);
-            }
-          },
-          assertMemoryAudienceCurrent() {
-            if (createRevoked && revokedGuard === "audience") {
-              throw new Error(expectedMessage);
-            }
-          },
-        });
-
-        await expect(
-          toolsA
-            .find((t) => t.name === "memory_recall")!
-            .execute("svc-a", { query: "status" }),
-        ).rejects.toThrow(expectedMessage);
-        expect(createBankSpy).toHaveBeenCalledTimes(1);
-        expect(fetchMock).not.toHaveBeenCalled();
-        createBankSpy.mockRestore();
-
-        // Phase B: Let `createBank` PUT succeed, then revoke during `updateBankConfig`
-        // async request preparation -> exactly 1 fetch (the authorized PUT), zero PATCH/recall!
-        let patchRevoked = false;
-        const origUpdateBankConfig = HindsightClient.prototype.updateBankConfig;
-        const updateBankSpy = vi
-          .spyOn(HindsightClient.prototype, "updateBankConfig")
-          .mockImplementation(function (
-            this: InstanceType<typeof HindsightClient>,
-            ...args
-          ) {
-            queueMicrotask(() => {
-              patchRevoked = true;
-            });
-            return origUpdateBankConfig.apply(this, args);
-          });
-
-        const toolsB = descriptor.create({
-          agentId: "main",
-          sessionKey,
-          requesterSenderId: `svc-user-${revokedGuard}`,
-          messageChannel: "discord",
-          nativeChannelId: `svc-${revokedGuard}`,
-          memoryAudience: {
-            kind: "conversation",
-            agentId: "main",
-            sessionKey,
-            sessionId: `sess-svc-${revokedGuard}`,
-          },
-          assertInvocationCurrent() {
-            if (patchRevoked && revokedGuard === "invocation") {
-              throw new Error(expectedMessage);
-            }
-          },
-          assertMemoryAudienceCurrent() {
-            if (patchRevoked && revokedGuard === "audience") {
-              throw new Error(expectedMessage);
-            }
-          },
-        });
-
-        await expect(
-          toolsB
-            .find((t) => t.name === "memory_recall")!
-            .execute("svc-b", { query: "status" }),
-        ).rejects.toThrow(expectedMessage);
-        expect(updateBankSpy).toHaveBeenCalledTimes(1);
-        expect(fetchMock).toHaveBeenCalledTimes(1);
-        const onlyDispatchedRequest = fetchMock.mock.calls[0]?.[0] as Request;
-        expect(onlyDispatchedRequest.method).toBe("PUT");
-        expect(extractFetchUrl(onlyDispatchedRequest)).toContain(
-          `/v1/default/banks/auth_test-svc-user-${revokedGuard}`,
-        );
-      } finally {
-        await registeredService?.stop?.({
-          config: {},
-          logger: { info() {}, warn() {}, error() {} },
-        });
-        registeredService = undefined;
-        rmSync(tempDir, { recursive: true, force: true });
-      }
     },
   );
 

@@ -7,7 +7,11 @@ import {
   writeFileSync,
   readdirSync,
 } from "fs";
-import { deriveBankId, prepareRetentionTranscript } from "./index.js";
+import {
+  parsePluginConfig,
+  deriveBankId,
+  prepareRetentionTranscript,
+} from "./index.js";
 import type { PluginConfig, PluginHookAgentContext } from "./types.js";
 import { parseSessionFile } from "./session-file.js";
 import {
@@ -93,15 +97,6 @@ interface SessionDirectory {
   path: string;
 }
 
-const DEFAULT_PLUGIN_CONFIG: PluginConfig = {
-  dynamicBankId: true,
-  retainRoles: ["user", "assistant"],
-};
-
-export function withBackfillConfigDefaults(config: PluginConfig): PluginConfig {
-  return { ...DEFAULT_PLUGIN_CONFIG, ...config };
-}
-
 export function defaultOpenClawRoot(): string {
   return resolve(join(homedir(), ".openclaw"));
 }
@@ -121,10 +116,11 @@ export function loadPluginConfigFromOpenClawRoot(
       entries?: Record<string, { config?: Record<string, unknown> }>;
     };
   };
-  const rawPluginConfig =
-    raw.plugins?.entries?.["hindsight-memory"]?.config || {};
+  const resolvedConfig = parsePluginConfig(
+    raw.plugins?.entries?.["hindsight-memory"]?.config,
+  );
   const referencedEnvKeys = BACKFILL_SECRET_FIELDS.flatMap((field) => {
-    const ref = parseSecretRef(rawPluginConfig[field]);
+    const ref = parseSecretRef(resolvedConfig[field]);
     return ref?.source === "env" ? [ref.id] : [];
   });
   const effectiveEnv = mergeOpenClawRootDotEnv(
@@ -132,7 +128,6 @@ export function loadPluginConfigFromOpenClawRoot(
     env,
     referencedEnvKeys,
   );
-  const resolvedConfig: Record<string, unknown> = { ...rawPluginConfig };
   for (const field of BACKFILL_SECRET_FIELDS) {
     if (!(field in resolvedConfig)) continue;
     const rawValue = resolvedConfig[field];
@@ -146,7 +141,7 @@ export function loadPluginConfigFromOpenClawRoot(
       resolvedConfig[field] = result.value;
     }
   }
-  return withBackfillConfigDefaults(resolvedConfig as PluginConfig);
+  return resolvedConfig;
 }
 
 function sessionDirectories(

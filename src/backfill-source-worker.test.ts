@@ -50,7 +50,7 @@ async function fixture(snapshotMode = false, claimStore = true) {
     session: { store: snapshotMode ? snapshotPath : source.storePath },
     privateSentinel: "never-copy",
     plugins: {
-      entries: { "hindsight-memory": { config: { bankId: "selected" } } },
+      entries: { "hindsight-memory": { config: { bank: { id: "selected" } } } },
     },
   };
   const readConfigFileSnapshot = vi.fn(async () => ({
@@ -190,7 +190,7 @@ describe("stock backfill original-root worker", () => {
     const f = await fixture();
     const before = { ...process.env };
     expect(await f.service.prepare()).toEqual({
-      pluginConfig: { bankId: "selected" },
+      pluginConfig: { bank: { id: "selected" } },
       agentIds: ["main", "other"],
     });
     await f.service.prepare();
@@ -507,9 +507,9 @@ describe("isolated stock snapshot reader", () => {
 
   it("refuses secret resolution in snapshot reader mode", async () => {
     const f = await fixture(true);
-    await expect(
-      f.service.resolveSecret?.("hindsightApiToken"),
-    ).rejects.toThrow(/Invalid backfill secret resolution operation/);
+    await expect(f.service.resolveSecret?.("apiKey")).rejects.toThrow(
+      /Invalid backfill secret resolution operation/,
+    );
     await f.service.close();
   });
 });
@@ -534,8 +534,8 @@ describe("stock backfill worker secret resolution", () => {
         entries: {
           "hindsight-memory": {
             config: {
-              hindsightApiUrl: "https://hindsight.example.test",
-              hindsightApiToken: tokenRef,
+              baseUrl: "https://hindsight.example.test",
+              apiKey: tokenRef,
             },
           },
         },
@@ -548,7 +548,7 @@ describe("stock backfill worker secret resolution", () => {
         path: string;
       }) => {
         expect(params.path).toBe(
-          "plugins.entries.hindsight-memory.config.hindsightApiToken",
+          "plugins.entries.hindsight-memory.config.apiKey",
         );
         expect(params.value).toEqual(tokenRef);
         expect(params.env.UNRELATED_KEY).toBeUndefined();
@@ -578,16 +578,16 @@ describe("stock backfill worker secret resolution", () => {
       OPENCLAW_STATE_DIR: root,
       OPENCLAW_CONFIG_PATH: join(root, "openclaw.json"),
     });
-    expect(await service.resolveSecret?.("hindsightApiToken")).toBe(
+    expect(await service.resolveSecret?.("apiKey")).toBe(
       "token-from-state-dotenv",
     );
     expect(resolveConfiguredSecretInputString).toHaveBeenCalledOnce();
 
     resolveConfiguredSecretInputString.mockResolvedValueOnce({
       unresolvedRefReason:
-        "plugins.entries.hindsight-memory.config.hindsightApiToken SecretRef is unresolved (env:default:HINDSIGHT_API_TOKEN).",
+        "plugins.entries.hindsight-memory.config.apiKey SecretRef is unresolved (env:default:HINDSIGHT_API_TOKEN).",
     } as unknown as { value: string | undefined });
-    await expect(service.resolveSecret?.("hindsightApiToken")).rejects.toThrow(
+    await expect(service.resolveSecret?.("apiKey")).rejects.toThrow(
       /SecretRef is unresolved/,
     );
     await service.close();

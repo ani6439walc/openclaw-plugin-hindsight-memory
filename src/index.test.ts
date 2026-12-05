@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { createRequire } from "module";
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import openclawManifest from "../openclaw.plugin.json" with { type: "json" };
 import { join } from "path";
 import {
   knowledgeToolDetails,
@@ -43,7 +43,6 @@ import {
   stripInternalRuntimeContext,
   stripMetadataEnvelopes,
   extractSenderIdFromText,
-  configureSenderPrefixStripping,
   getPluginConfig,
   scopeClient,
   formatHookPerf,
@@ -54,17 +53,6 @@ import {
   defaultRetainQueuePath,
 } from "./index.js";
 import type { PluginConfig, MemoryResult, OpenClawPluginApi } from "./types.js";
-
-const require = createRequire(import.meta.url);
-const openclawManifest = require("../openclaw.plugin.json") as {
-  configSchema?: {
-    properties?: {
-      retainContext?: {
-        default?: string;
-      };
-    };
-  };
-};
 
 // ---------------------------------------------------------------------------
 // stripMemoryTags
@@ -637,7 +625,9 @@ describe("buildRetainRequest", () => {
         "hello world",
         2,
         { sessionKey },
-        rotation === undefined ? {} : { retainDocumentRotation: rotation },
+        rotation === undefined
+          ? {}
+          : { retain: { documentRotation: rotation } },
         Date.parse("2026-12-04T00:00:00.000Z"),
         { appendSupported: true, timeZone: "UTC", turnIndex: 1 },
       );
@@ -661,7 +651,7 @@ describe("buildRetainRequest", () => {
           "hello world",
           2,
           { sessionKey },
-          { retainDocumentRotation },
+          { retain: { documentRotation: retainDocumentRotation } },
           Date.parse("2026-12-04T00:00:00.000Z"),
           { ...options, retentionScope, turnIndex: 4 },
         );
@@ -686,8 +676,10 @@ describe("buildRetainRequest", () => {
         senderId: "user:456",
       },
       {
-        retainSource: "openclaw",
-        retainTags: ["source_system:openclaw", "agent:agentname"],
+        retain: {
+          source: "openclaw",
+          tags: ["source_system:openclaw", "agent:agentname"],
+        },
       },
       1700000000000,
       { appendSupported: true },
@@ -762,7 +754,7 @@ describe("buildRetainRequest", () => {
       "hello world",
       1,
       {},
-      { retainContext: "Custom extraction guidance." },
+      { retain: { context: "Custom extraction guidance." } },
       1700000000000,
       { turnIndex: 1 },
     );
@@ -775,7 +767,7 @@ describe("buildRetainRequest", () => {
       "hello world",
       1,
       {},
-      { retainContext: "  Custom extraction guidance. \n" },
+      { retain: { context: "  Custom extraction guidance. \n" } },
       1700000000000,
       { turnIndex: 1 },
     );
@@ -792,7 +784,7 @@ describe("buildRetainRequest", () => {
         sessionKey: "agent:main:main",
         messageProvider: "discord",
       },
-      { retainSource: "openclaw" },
+      { retain: { source: "openclaw" } },
       1700000000000,
       { turnIndex: 4, appendSupported: false },
     );
@@ -811,7 +803,7 @@ describe("buildRetainRequest", () => {
         sessionKey: "agent:main:main",
         messageProvider: "discord",
       },
-      { retainSource: "openclaw" },
+      { retain: { source: "openclaw" } },
       1700000000000,
       { turnIndex: 6 },
     );
@@ -854,9 +846,7 @@ describe("buildRetainRequest", () => {
         messageProvider: "discord",
         senderId: "user:456",
       },
-      {
-        retainSource: "openclaw",
-      },
+      { retain: { source: "openclaw" } },
       1700000000000,
       {
         retentionScope: "window",
@@ -887,9 +877,7 @@ describe("buildRetainRequest", () => {
       "hello world",
       1,
       {},
-      {
-        retainTags: ["source_system:openclaw", "agent:main"],
-      },
+      { retain: { tags: ["source_system:openclaw", "agent:main"] } },
       1700000000000,
       {
         turnIndex: 1,
@@ -965,8 +953,8 @@ describe("stripInlineTimestampPrefix", () => {
 
 describe("prepareRetentionTranscript", () => {
   const baseConfig: PluginConfig = {
-    dynamicBankId: true,
-    retainRoles: ["user", "assistant"],
+    bank: { dynamic: true },
+    retain: { roles: ["user", "assistant"] },
   };
 
   it("lifts message timestamps into a structured field and strips inline prefix (json+toolcalls)", () => {
@@ -1005,7 +993,10 @@ describe("prepareRetentionTranscript", () => {
   });
 
   it("lifts message timestamps into a structured field (json without toolcalls)", () => {
-    const config: PluginConfig = { ...baseConfig, retainToolCalls: false };
+    const config: PluginConfig = {
+      ...baseConfig,
+      retain: { toolCalls: false },
+    };
     const messages = [
       {
         role: "user",
@@ -1049,7 +1040,7 @@ describe("prepareRetentionTranscript", () => {
   });
 
   it("filters out excluded roles", () => {
-    const config: PluginConfig = { ...baseConfig, retainRoles: ["user"] };
+    const config: PluginConfig = { ...baseConfig, retain: { roles: ["user"] } };
     const messages = [
       { role: "user", content: "User msg" },
       { role: "assistant", content: "Assistant msg" },
@@ -1132,7 +1123,10 @@ describe("prepareRetentionTranscript", () => {
   });
 
   it("strips Feishu runtime headers from retained text-only content", () => {
-    const config: PluginConfig = { ...baseConfig, retainToolCalls: false };
+    const config: PluginConfig = {
+      ...baseConfig,
+      retain: { toolCalls: false },
+    };
     const messages = [
       {
         role: "user",
@@ -1203,7 +1197,10 @@ describe("prepareRetentionTranscript", () => {
   });
 
   it("flattens content to a string when retainToolCalls is false", () => {
-    const config: PluginConfig = { ...baseConfig, retainToolCalls: false };
+    const config: PluginConfig = {
+      ...baseConfig,
+      retain: { toolCalls: false },
+    };
     const messages = [
       { role: "user", content: "Hello there" },
       { role: "assistant", content: "Hi back" },
@@ -1344,22 +1341,6 @@ describe("prepareRetentionTranscript", () => {
     expect(toolResult.content.length).toBe(2000 + "... (truncated)".length);
   });
 
-  it('emits legacy text markers when retainFormat is "text"', () => {
-    const config: PluginConfig = { ...baseConfig, retainFormat: "text" };
-    const messages = [
-      { role: "user", content: "Hello there" },
-      { role: "assistant", content: "Hi back" },
-    ];
-    const result = prepareRetentionTranscript(messages, config);
-    expect(result).not.toBeNull();
-    expect(result!.transcript).toContain(
-      "[role: user]\nHello there\n[user:end]",
-    );
-    expect(result!.transcript).toContain(
-      "[role: assistant]\nHi back\n[assistant:end]",
-    );
-  });
-
   it("reports accurate messageCount excluding empty messages", () => {
     const messages = [
       { role: "user", content: "Real message" },
@@ -1377,7 +1358,10 @@ describe("prepareRetentionTranscript", () => {
   });
 
   it("does not wrap retained JSON content in a context header", () => {
-    const config: PluginConfig = { ...baseConfig, retainToolCalls: false };
+    const config: PluginConfig = {
+      ...baseConfig,
+      retain: { toolCalls: false },
+    };
     const messages = [{ role: "user", content: "What's MIN-123 status?" }];
     const result = prepareRetentionTranscript(messages, config);
     expect(result).not.toBeNull();
@@ -1390,18 +1374,6 @@ describe("prepareRetentionTranscript", () => {
     expect(result!.transcript).not.toContain("channel:");
     expect(result!.transcript).not.toContain("provider:");
     expect(result?.messageCount).toBe(1);
-  });
-
-  it("does not wrap retained text content in a context header", () => {
-    const config: PluginConfig = { ...baseConfig, retainFormat: "text" };
-    const messages = [{ role: "user", content: "ping" }];
-    const result = prepareRetentionTranscript(messages, config);
-    expect(result).not.toBeNull();
-    expect(result!.transcript).not.toContain("[context]");
-    expect(result!.transcript).not.toContain("sender:");
-    expect(result!.transcript).not.toContain("channel:");
-    expect(result!.transcript).not.toContain("provider:");
-    expect(result!.transcript).toContain("[role: user]\nping\n[user:end]");
   });
 
   it("returns null for unclassified settlement text in default JSON format", () => {
@@ -1421,7 +1393,10 @@ describe("prepareRetentionTranscript", () => {
   });
 
   it("returns null for unclassified settlement text in text-only JSON mode", () => {
-    const config: PluginConfig = { ...baseConfig, retainToolCalls: false };
+    const config: PluginConfig = {
+      ...baseConfig,
+      retain: { toolCalls: false },
+    };
     const settleMessages = [
       {
         role: "user",
@@ -1431,22 +1406,6 @@ describe("prepareRetentionTranscript", () => {
       {
         role: "assistant",
         content: "Acknowledged.",
-      },
-    ];
-    const result = prepareRetentionTranscript(settleMessages, config);
-    expect(result).toBeNull();
-  });
-
-  it("returns null for unclassified settlement text in text format", () => {
-    const config: PluginConfig = { ...baseConfig, retainFormat: "text" };
-    const settleMessages = [
-      {
-        role: "user",
-        content: "[Subagent Context] Worker finished work successfully.",
-      },
-      {
-        role: "assistant",
-        content: "OK.",
       },
     ];
     const result = prepareRetentionTranscript(settleMessages, config);
@@ -1625,7 +1584,10 @@ describe("prepareRetentionTranscript", () => {
     });
 
     it("retains genuine user text around context block in text-only JSON mode", () => {
-      const config: PluginConfig = { ...baseConfig, retainToolCalls: false };
+      const config: PluginConfig = {
+        ...baseConfig,
+        retain: { toolCalls: false },
+      };
       const messagesBefore = [
         { role: "user", content: textBeforeContext },
         { role: "assistant", content: "Noted, using PostgreSQL." },
@@ -1650,37 +1612,6 @@ describe("prepareRetentionTranscript", () => {
         { role: "user", content: "Please summarize the meeting notes." },
         { role: "assistant", content: "Meeting summary ready." },
       ]);
-      expect(resultAfter!.transcript).not.toContain(
-        "BEGIN_OPENCLAW_INTERNAL_CONTEXT",
-      );
-    });
-
-    it("retains genuine user text around context block in text format", () => {
-      const config: PluginConfig = { ...baseConfig, retainFormat: "text" };
-      const messagesBefore = [
-        { role: "user", content: textBeforeContext },
-        { role: "assistant", content: "Noted, using PostgreSQL." },
-      ];
-      const resultBefore = prepareRetentionTranscript(messagesBefore, config);
-      expect(resultBefore).not.toBeNull();
-      expect(resultBefore!.transcript).toContain(
-        "Remember that I prefer PostgreSQL.",
-      );
-      expect(resultBefore!.transcript).toContain("Noted, using PostgreSQL.");
-      expect(resultBefore!.transcript).not.toContain(
-        "BEGIN_OPENCLAW_INTERNAL_CONTEXT",
-      );
-
-      const messagesAfter = [
-        { role: "user", content: textAfterContext },
-        { role: "assistant", content: "Meeting summary ready." },
-      ];
-      const resultAfter = prepareRetentionTranscript(messagesAfter, config);
-      expect(resultAfter).not.toBeNull();
-      expect(resultAfter!.transcript).toContain(
-        "Please summarize the meeting notes.",
-      );
-      expect(resultAfter!.transcript).toContain("Meeting summary ready.");
       expect(resultAfter!.transcript).not.toContain(
         "BEGIN_OPENCLAW_INTERNAL_CONTEXT",
       );
@@ -1807,7 +1738,10 @@ describe("prepareRetentionTranscript", () => {
       });
 
       it("sanitizes context split across adjacent text blocks in text-only JSON mode", () => {
-        const config: PluginConfig = { ...baseConfig, retainToolCalls: false };
+        const config: PluginConfig = {
+          ...baseConfig,
+          retain: { toolCalls: false },
+        };
         const messages = [
           { role: "user", content: splitContextBlocks },
           {
@@ -1830,32 +1764,6 @@ describe("prepareRetentionTranscript", () => {
         ]);
         expect(result!.transcript).toContain("Remember PostgreSQL.");
         expect(result!.transcript).toContain("Use UTC timestamps.");
-        expect(result!.transcript).not.toContain(
-          "BEGIN_OPENCLAW_INTERNAL_CONTEXT",
-        );
-        expect(result!.transcript).not.toContain(
-          "END_OPENCLAW_INTERNAL_CONTEXT",
-        );
-        expect(result!.transcript).not.toContain("SECRET_ONE");
-        expect(result!.transcript).not.toContain("SECRET_TWO");
-      });
-
-      it("sanitizes context split across adjacent text blocks in text format", () => {
-        const config: PluginConfig = { ...baseConfig, retainFormat: "text" };
-        const messages = [
-          { role: "user", content: splitContextBlocks },
-          {
-            role: "assistant",
-            content: "Understood, PostgreSQL and UTC timestamps.",
-          },
-        ];
-        const result = prepareRetentionTranscript(messages, config);
-        expect(result).not.toBeNull();
-        expect(result!.transcript).toContain("Remember PostgreSQL.");
-        expect(result!.transcript).toContain("Use UTC timestamps.");
-        expect(result!.transcript).toContain(
-          "Understood, PostgreSQL and UTC timestamps.",
-        );
         expect(result!.transcript).not.toContain(
           "BEGIN_OPENCLAW_INTERNAL_CONTEXT",
         );
@@ -2246,8 +2154,7 @@ describe("truncateRecallQuery", () => {
 
 describe("session identity helpers", () => {
   const baseConfig: PluginConfig = {
-    dynamicBankId: true,
-    dynamicBankGranularity: ["agent", "channel", "user"],
+    bank: { dynamic: true, granularity: ["agent", "channel", "user"] },
   };
 
   it("parses main sessions", () => {
@@ -2427,7 +2334,7 @@ describe("session identity helpers", () => {
   it("allows agent:*:main sessions through when agent banking is enabled", () => {
     const result = getIdentitySkipReason(
       { sessionKey: "agent:project-alpha:main" },
-      { dynamicBankGranularity: ["agent"] },
+      { bank: { granularity: ["agent"] } },
     );
     expect(result.reason).toBeUndefined();
     expect(result.resolvedCtx?.agentId).toBe("project-alpha");
@@ -2437,7 +2344,7 @@ describe("session identity helpers", () => {
   it("allows provider main when agent banking is enabled", () => {
     const result = getIdentitySkipReason(
       { sessionKey: "agent:main:main" },
-      { dynamicBankGranularity: ["agent"] },
+      { bank: { granularity: ["agent"] } },
     );
     expect(result.reason).toBeUndefined();
   });
@@ -2445,7 +2352,7 @@ describe("session identity helpers", () => {
   it("allows cron sessions when agent banking is enabled", () => {
     const result = getIdentitySkipReason(
       { sessionKey: "agent:main:cron:nightly:cleanup" },
-      { dynamicBankGranularity: ["agent"] },
+      { bank: { granularity: ["agent"] } },
     );
     expect(result.reason).toBeUndefined();
   });
@@ -2457,7 +2364,7 @@ describe("session identity helpers", () => {
         messageProvider: "cli",
         senderId: "anonymous",
       },
-      { dynamicBankGranularity: ["agent"] },
+      { bank: { granularity: ["agent"] } },
     );
     expect(result.reason).toBeUndefined();
     expect(result.resolvedCtx?.senderId).toBe("agent-user:project-beta");
@@ -2466,7 +2373,7 @@ describe("session identity helpers", () => {
   it("allows agent:*:main sessions through when a static bankId is configured", () => {
     const result = getIdentitySkipReason(
       { sessionKey: "agent:main:main" },
-      { dynamicBankId: false, bankId: "shared-bank" },
+      { bank: { dynamic: false, id: "shared-bank" } },
     );
     expect(result.reason).toBeUndefined();
     expect(result.resolvedCtx?.senderId).toBe("agent-user:main");
@@ -2479,7 +2386,7 @@ describe("session identity helpers", () => {
         sessionKey: "agent:main:dashboard:12345678-90ab-cdef-1234-567890abcdef",
       },
       dispatchChannel: "webchat",
-      pluginConfig: { dynamicBankId: false, bankId: "shared-bank" },
+      pluginConfig: { bank: { dynamic: false, id: "shared-bank" } },
     });
 
     expect(result.skipReason).toBeUndefined();
@@ -2499,7 +2406,7 @@ describe("session identity helpers", () => {
         sessionKey: "agent:main:dashboard:12345678-90ab-cdef-1234-567890abcdee",
       },
       dispatchChannel: "webchat",
-      pluginConfig: { dynamicBankGranularity: ["channel", "user"] },
+      pluginConfig: { bank: { granularity: ["channel", "user"] } },
     });
 
     expect(result.skipReason).toEqual({
@@ -2511,7 +2418,7 @@ describe("session identity helpers", () => {
   it("allows agent:*:main when dynamicBankId is false but bankId is missing (default granularity includes 'agent')", () => {
     const result = getIdentitySkipReason(
       { sessionKey: "agent:main:main" },
-      { dynamicBankId: false },
+      { bank: { dynamic: false } },
     );
     // Default agentBanking is true (default granularity includes 'agent'),
     // so the session is allowed even without an explicit bankId.
@@ -2521,7 +2428,7 @@ describe("session identity helpers", () => {
   it("does not broaden the carve-out when granularity excludes 'agent' and bankId is missing", () => {
     const result = getIdentitySkipReason(
       { sessionKey: "agent:main:main" },
-      { dynamicBankId: false, dynamicBankGranularity: ["channel", "user"] },
+      { bank: { dynamic: false, granularity: ["channel", "user"] } },
     );
     expect(result.reason).toEqual({
       kind: "final",
@@ -2538,7 +2445,7 @@ describe("session identity helpers", () => {
   it("skips agent:*:main sessions when granularity explicitly excludes 'agent'", () => {
     const result = getIdentitySkipReason(
       { sessionKey: "agent:main:main" },
-      { dynamicBankGranularity: ["channel", "user"] },
+      { bank: { granularity: ["channel", "user"] } },
     );
     expect(result.reason).toEqual({
       kind: "final",
@@ -2646,14 +2553,14 @@ describe("resolveAndCacheIdentity dispatch-surface gate (#1541)", () => {
         ctx: { sessionKey, senderId: "researcher", channelId: "research-room" },
         dispatchChannel: "discord",
         pluginConfig: {
-          dynamicBankGranularity: ["provider", "channel", "user"],
+          bank: { granularity: ["provider", "channel", "user"] },
         },
       });
       expect(skipReason).toBeUndefined();
       expect(resolvedCtx?.messageProvider).toBe("discord");
       expect(
         deriveBankId(resolvedCtx, {
-          dynamicBankGranularity: ["provider", "channel", "user"],
+          bank: { granularity: ["provider", "channel", "user"] },
         }),
       ).toBe("discord::research-room::researcher");
     },
@@ -2687,7 +2594,7 @@ describe("resolveAndCacheIdentity dispatch-surface gate (#1541)", () => {
         senderId: "user-1541-static",
       },
       dispatchChannel: "webchat",
-      pluginConfig: { dynamicBankId: false, bankId: "shared-bank" },
+      pluginConfig: { bank: { dynamic: false, id: "shared-bank" } },
     });
 
     expect(skipReason).toBeUndefined();
@@ -2701,7 +2608,7 @@ describe("resolveAndCacheIdentity dispatch-surface gate (#1541)", () => {
         senderId: "user-1541-agentonly",
       },
       dispatchChannel: "webchat",
-      pluginConfig: { dynamicBankGranularity: ["agent", "user"] },
+      pluginConfig: { bank: { granularity: ["agent", "user"] } },
     });
 
     expect(skipReason).toBeUndefined();
@@ -2749,7 +2656,7 @@ describe("resolveAndCacheIdentity dispatch-surface gate (#1541)", () => {
         senderId: "user-3890",
       },
       dispatchChannel: "webchat",
-      pluginConfig: { agentBankMap: { inbound: "ps-technology" } },
+      pluginConfig: { bank: { agentMap: { inbound: "ps-technology" } } },
     });
 
     expect(skipReason).toBeUndefined();
@@ -2764,7 +2671,7 @@ describe("resolveAndCacheIdentity dispatch-surface gate (#1541)", () => {
         senderId: "user-3890b",
       },
       dispatchChannel: "webchat",
-      pluginConfig: { agentBankMap: { inbound: "ps-technology" } },
+      pluginConfig: { bank: { agentMap: { inbound: "ps-technology" } } },
     });
 
     expect(skipReason).toEqual({
@@ -2781,7 +2688,7 @@ describe("resolveAndCacheIdentity dispatch-surface gate (#1541)", () => {
       const { skipReason } = resolveAndCacheIdentity({
         sessionKey,
         ctx: { sessionKey, agentId: "inbound" },
-        pluginConfig: { agentBankMap: { inbound: "ps-technology" } },
+        pluginConfig: { bank: { agentMap: { inbound: "ps-technology" } } },
       });
 
       expect(skipReason).toBeUndefined();
@@ -2793,7 +2700,7 @@ describe("resolveAndCacheIdentity dispatch-surface gate (#1541)", () => {
     const { skipReason } = resolveAndCacheIdentity({
       sessionKey,
       ctx: { sessionKey, agentId: "inbound" },
-      pluginConfig: { agentBankMap: { inbound: "ps-technology" } },
+      pluginConfig: { bank: { agentMap: { inbound: "ps-technology" } } },
     });
     expect(skipReason?.kind).toBe("final");
   });
@@ -3012,69 +2919,14 @@ function makeApi(rawConfig: Record<string, unknown>): OpenClawPluginApi {
 
 describe("getPluginConfig — retain document rotation", () => {
   it.each([
-    [{ retainDocumentRotation: "weekly" }, "weekly"],
-    [{ retainDocumentRotation: "monthly" }, "monthly"],
-    [{ retainDocumentRotation: "none" }, "none"],
-    [{ retainDocumentRotation: "daily" }, "none"],
+    [{ retain: { documentRotation: "weekly" } }, "weekly"],
+    [{ retain: { documentRotation: "monthly" } }, "monthly"],
+    [{ retain: { documentRotation: "none" } }, "none"],
     [{}, "none"],
   ] as const)("normalizes %j to %s", (config, expected) => {
-    expect(getPluginConfig(makeApi(config)).retainDocumentRotation).toBe(
+    expect(getPluginConfig(makeApi(config)).retain.documentRotation).toBe(
       expected,
     );
-  });
-});
-
-describe("getPluginConfig — retainQueue whitelist (#1443)", () => {
-  it("passes retainQueuePath through when set to a non-empty string", () => {
-    const cfg = getPluginConfig(
-      makeApi({ retainQueuePath: "/custom/path/retain.jsonl" }),
-    );
-    expect(cfg.retainQueuePath).toBe("/custom/path/retain.jsonl");
-  });
-
-  it("drops retainQueuePath when blank or non-string", () => {
-    expect(
-      getPluginConfig(makeApi({ retainQueuePath: "   " })).retainQueuePath,
-    ).toBeUndefined();
-    expect(
-      getPluginConfig(makeApi({ retainQueuePath: 42 })).retainQueuePath,
-    ).toBeUndefined();
-    expect(getPluginConfig(makeApi({})).retainQueuePath).toBeUndefined();
-  });
-
-  it("passes retainQueueMaxAgeMs through (including the sentinel -1)", () => {
-    expect(
-      getPluginConfig(makeApi({ retainQueueMaxAgeMs: 86_400_000 }))
-        .retainQueueMaxAgeMs,
-    ).toBe(86_400_000);
-    expect(
-      getPluginConfig(makeApi({ retainQueueMaxAgeMs: -1 })).retainQueueMaxAgeMs,
-    ).toBe(-1);
-  });
-
-  it("drops retainQueueMaxAgeMs when not a number", () => {
-    expect(
-      getPluginConfig(makeApi({ retainQueueMaxAgeMs: "86400000" }))
-        .retainQueueMaxAgeMs,
-    ).toBeUndefined();
-  });
-
-  it("passes retainQueueFlushIntervalMs through when positive", () => {
-    expect(
-      getPluginConfig(makeApi({ retainQueueFlushIntervalMs: 30_000 }))
-        .retainQueueFlushIntervalMs,
-    ).toBe(30_000);
-  });
-
-  it("drops retainQueueFlushIntervalMs when zero, negative, or non-number", () => {
-    expect(
-      getPluginConfig(makeApi({ retainQueueFlushIntervalMs: 0 }))
-        .retainQueueFlushIntervalMs,
-    ).toBeUndefined();
-    expect(
-      getPluginConfig(makeApi({ retainQueueFlushIntervalMs: -5 }))
-        .retainQueueFlushIntervalMs,
-    ).toBeUndefined();
   });
 });
 
@@ -3108,92 +2960,12 @@ describe("defaultRetainQueuePath", () => {
   });
 });
 
-describe("getPluginConfig — automatic memory scope", () => {
-  it.each([
-    {},
-    { scope: {} },
-    { scope: { skipRecallSessions: [], skipRetainSessions: [] } },
-  ])("defaults to no scope exclusions: %j", (config) => {
-    expect(getPluginConfig(makeApi(config)).scope).toEqual({
-      skipRecallSessions: [],
-      skipRetainSessions: [],
-    });
-  });
-
-  it("preserves independent recall and retain patterns", () => {
-    const scope = {
-      skipRecallSessions: ["agent:*:cron:**"],
-      skipRetainSessions: ["agent:librarian:subagent:**", "**:review:**"],
-    };
-    expect(getPluginConfig(makeApi({ scope })).scope).toEqual(scope);
-  });
-
-  it.each(
-    [
-      null,
-      false,
-      [],
-      "all",
-      { agents: [] },
-      { skipRecallSessions: null },
-      { skipRecallSessions: "**" },
-      { skipRecallSessions: [false] },
-      { skipRecallSessions: [""] },
-      { skipRetainSessions: {} },
-      { skipRetainSessions: [1] },
-    ].map((scope) => ({ scope })),
-  )(
-    "rejects invalid scope rather than dropping exclusions: %j",
-    ({ scope }) => {
-      expect(() => getPluginConfig(makeApi({ scope }))).toThrow(/scope/);
-    },
-  );
-
-  it.each([
-    "enableTools",
-    "enableKnowledgeTools",
-    "autoRecall",
-    "autoRetain",
-    "excludeProviders",
-    "ignoreSessionPatterns",
-    "statelessSessionPatterns",
-    "skipStatelessSessions",
-    "operationalSessionPolicy",
-  ])("requires explicit migration of removed setting %s", (key) => {
-    expect(() => getPluginConfig(makeApi({ [key]: false }))).toThrow(
-      new RegExp(key),
-    );
-  });
-});
-
-describe("getPluginConfig — preferObservations (#2977)", () => {
-  it("passes preferObservations=true through when set", () => {
-    expect(
-      getPluginConfig(makeApi({ preferObservations: true })).preferObservations,
-    ).toBe(true);
-  });
-
-  it("defaults to false when not set or set to a non-boolean truthy value", () => {
-    expect(getPluginConfig(makeApi({})).preferObservations).toBe(false);
-    expect(
-      getPluginConfig(makeApi({ preferObservations: false }))
-        .preferObservations,
-    ).toBe(false);
-    expect(
-      getPluginConfig(makeApi({ preferObservations: "true" }))
-        .preferObservations,
-    ).toBe(false);
-    expect(
-      getPluginConfig(makeApi({ preferObservations: 1 })).preferObservations,
-    ).toBe(false);
-  });
-});
-
 describe("recallMinScores (#4143)", () => {
   it("passes configured score floors through plugin config", () => {
     const recallMinScores = { semantic: 0.2, reranker: 0.3, final: null };
     expect(
-      getPluginConfig(makeApi({ recallMinScores })).recallMinScores,
+      getPluginConfig(makeApi({ recall: { minScores: recallMinScores } }))
+        .recall.minScores,
     ).toEqual(recallMinScores);
   });
 
@@ -3252,180 +3024,39 @@ describe("formatHookPerf (#1406)", () => {
   });
 });
 
-describe("getPluginConfig — debugPerfTiming flag (#1406)", () => {
-  it("defaults to false when unset", () => {
-    expect(getPluginConfig(makeApi({})).debugPerfTiming).toBe(false);
-  });
-
-  it("only accepts strict true (not truthy)", () => {
-    expect(
-      getPluginConfig(makeApi({ debugPerfTiming: true })).debugPerfTiming,
-    ).toBe(true);
-    expect(
-      getPluginConfig(makeApi({ debugPerfTiming: false })).debugPerfTiming,
-    ).toBe(false);
-    expect(
-      getPluginConfig(makeApi({ debugPerfTiming: "yes" })).debugPerfTiming,
-    ).toBe(false);
-    expect(
-      getPluginConfig(makeApi({ debugPerfTiming: 1 })).debugPerfTiming,
-    ).toBe(false);
-  });
-});
-
-describe("getPluginConfig — recall minimum query characters", () => {
-  it("defaults to 5 and accepts positive integers", () => {
-    expect(getPluginConfig(makeApi({})).minTriggerChars).toBe(5);
-    expect(
-      getPluginConfig(makeApi({ minTriggerChars: 1 })).minTriggerChars,
-    ).toBe(1);
-    expect(
-      getPluginConfig(makeApi({ minTriggerChars: 20 })).minTriggerChars,
-    ).toBe(20);
-  });
-
-  it.each([0, -1, 1.5, NaN, Infinity, "2", null])(
-    "defaults invalid value %s to 5",
-    (value) => {
-      expect(
-        getPluginConfig(makeApi({ minTriggerChars: value })).minTriggerChars,
-      ).toBe(5);
-    },
-  );
-});
-
-describe("getPluginConfig — recall injection position", () => {
-  it("defaults missing or invalid values to user context", () => {
-    expect(getPluginConfig(makeApi({})).recallInjectionPosition).toBe("user");
-    expect(
-      getPluginConfig(makeApi({ recallInjectionPosition: "invalid" }))
-        .recallInjectionPosition,
-    ).toBe("user");
-  });
-
-  it.each(["prepend", "append", "user"] as const)(
-    "preserves an explicit %s value",
-    (position) => {
-      expect(
-        getPluginConfig(makeApi({ recallInjectionPosition: position }))
-          .recallInjectionPosition,
-      ).toBe(position);
-    },
-  );
-});
-
-describe("getPluginConfig — mission semantics (#1270, #1353)", () => {
-  it("does not substitute a default mission when bankMission is unset", () => {
-    const cfg = getPluginConfig(makeApi({}));
-    expect(cfg.bankMission).toBeUndefined();
-  });
-
-  it("treats empty-string bankMission as opt-out (no default fallback)", () => {
-    const cfg = getPluginConfig(makeApi({ bankMission: "" }));
-    expect(cfg.bankMission).toBeUndefined();
-  });
-
-  it("passes through an explicit bankMission verbatim", () => {
-    const cfg = getPluginConfig(
-      makeApi({ bankMission: "You are Cooper, the orchestrator." }),
-    );
-    expect(cfg.bankMission).toBe("You are Cooper, the orchestrator.");
-  });
-
-  it("exposes retainMission and observationsMission when set", () => {
-    const cfg = getPluginConfig(
-      makeApi({
-        retainMission: "Extract architectural decisions only.",
-        observationsMission: "Synthesise stable preferences.",
-      }),
-    );
-    expect(cfg.retainMission).toBe("Extract architectural decisions only.");
-    expect(cfg.observationsMission).toBe("Synthesise stable preferences.");
-  });
-
-  it("treats empty-string retainMission and observationsMission as unset", () => {
-    const cfg = getPluginConfig(
-      makeApi({ retainMission: "", observationsMission: "" }),
-    );
-    expect(cfg.retainMission).toBeUndefined();
-    expect(cfg.observationsMission).toBeUndefined();
-  });
-});
-
-describe("getPluginConfig — dynamic bank defaults", () => {
-  it("leaves bank default fields unset when not configured", () => {
-    const cfg = getPluginConfig(makeApi({}));
-    expect(cfg.retainExtractionMode).toBeUndefined();
-    expect(cfg.enableObservations).toBeUndefined();
-    expect(cfg.enableAutoConsolidation).toBeUndefined();
-    expect(cfg.dispositionSkepticism).toBeUndefined();
-    expect(cfg.entityLabels).toBeUndefined();
-  });
-
-  it("normalizes configured bank default fields", () => {
-    const labels = [{ name: "person", description: "Human" }];
-    const cfg = getPluginConfig(
-      makeApi({
-        retainExtractionMode: "VERBOSE",
-        enableObservations: true,
-        enableAutoConsolidation: false,
-        dispositionSkepticism: 4,
-        dispositionLiteralism: 2,
-        dispositionEmpathy: 5,
-        entityLabels: labels,
-      }),
-    );
-    expect(cfg.retainExtractionMode).toBe("verbose");
-    expect(cfg.enableObservations).toBe(true);
-    expect(cfg.enableAutoConsolidation).toBe(false);
-    expect(cfg.dispositionSkepticism).toBe(4);
-    expect(cfg.entityLabels).toEqual(labels);
-  });
-
-  it("rejects invalid retainExtractionMode and disposition values", () => {
-    const cfg = getPluginConfig(
-      makeApi({
-        retainExtractionMode: "not-a-mode",
-        dispositionSkepticism: 9,
-      }),
-    );
-    expect(cfg.retainExtractionMode).toBeUndefined();
-    expect(cfg.dispositionSkepticism).toBeUndefined();
-  });
-});
-
 describe("getPluginConfig — retainContext", () => {
   it("defaults retainContext to the built-in OpenClaw transcript guidance", () => {
     const cfg = getPluginConfig(makeApi({}));
-    expect(cfg.retainContext).toBe(DEFAULT_RETAIN_CONTEXT);
+    expect(cfg.retain.context).toBe(DEFAULT_RETAIN_CONTEXT);
   });
 
   it("passes through an explicit non-empty retainContext", () => {
     const cfg = getPluginConfig(
-      makeApi({ retainContext: "Treat IDs as routing metadata." }),
+      makeApi({ retain: { context: "Treat IDs as routing metadata." } }),
     );
-    expect(cfg.retainContext).toBe("Treat IDs as routing metadata.");
+    expect(cfg.retain.context).toBe("Treat IDs as routing metadata.");
   });
 
   it("trims an explicit retainContext", () => {
     const cfg = getPluginConfig(
-      makeApi({ retainContext: " Treat IDs as routing metadata. \n" }),
+      makeApi({ retain: { context: " Treat IDs as routing metadata. \n" } }),
     );
-    expect(cfg.retainContext).toBe("Treat IDs as routing metadata.");
+    expect(cfg.retain.context).toBe("Treat IDs as routing metadata.");
   });
 
-  it("falls back to the default when retainContext is blank or non-string", () => {
-    expect(getPluginConfig(makeApi({ retainContext: "" })).retainContext).toBe(
-      DEFAULT_RETAIN_CONTEXT,
-    );
-    expect(getPluginConfig(makeApi({ retainContext: 42 })).retainContext).toBe(
-      DEFAULT_RETAIN_CONTEXT,
+  it("defaults blank retain.context and rejects non-string values", () => {
+    expect(
+      getPluginConfig(makeApi({ retain: { context: "" } })).retain.context,
+    ).toBe(DEFAULT_RETAIN_CONTEXT);
+    expect(() => getPluginConfig(makeApi({ retain: { context: 42 } }))).toThrow(
+      /context/,
     );
   });
 
   it("keeps the plugin manifest default in sync with the code default", () => {
     expect(
-      openclawManifest.configSchema?.properties?.retainContext?.default,
+      openclawManifest.configSchema?.properties?.retain?.properties?.context
+        ?.default,
     ).toBe(DEFAULT_RETAIN_CONTEXT);
   });
 });
@@ -3435,10 +3066,7 @@ describe("getPluginConfig — retainContext", () => {
 // ---------------------------------------------------------------------------
 
 describe("resolveBankIdForKnowledgeTools", () => {
-  const userScopedConfig: PluginConfig = {
-    dynamicBankGranularity: ["user"],
-    bankIdPrefix: "nemoclaw_intel",
-  };
+  const userScopedConfig: PluginConfig = { bank: { granularity: ["user"] } };
 
   it("uses trusted sender and channel fields from the official tool context when memoryAudience is prepared", () => {
     const sessionKey = "agent:main:discord:channel:contract-tools";
@@ -3459,7 +3087,7 @@ describe("resolveBankIdForKnowledgeTools", () => {
       userScopedConfig,
     );
     expect(resolution.identityError).toBeUndefined();
-    expect(resolution.bankId).toBe("nemoclaw_intel-trusted-requester");
+    expect(resolution.bankId).toBe("trusted-requester");
   });
 
   it("routes msteams direct sessions to the per-user bank, not shared defaults", () => {
@@ -3480,10 +3108,9 @@ describe("resolveBankIdForKnowledgeTools", () => {
     );
 
     expect(resolution.identityError).toBeUndefined();
-    expect(resolution.bankId).toBe(`nemoclaw_intel-${userId}`);
+    expect(resolution.bankId).toBe(`${userId}`);
     expect(resolution.bankId).not.toBe("openclaw");
-    expect(resolution.bankId).not.toBe("nemoclaw_intel-openclaw");
-    expect(resolution.bankId).not.toBe("nemoclaw_intel-anonymous");
+    expect(resolution.bankId).not.toBe("anonymous");
   });
 
   it("does not silently fall back to shared/default bank when user identity is missing", () => {
@@ -3504,14 +3131,13 @@ describe("resolveBankIdForKnowledgeTools", () => {
 
     expect(resolution.identityError).toMatch(/missing stable sender identity/);
     expect(resolution.bankId).not.toBe("openclaw");
-    expect(resolution.bankId).not.toBe("nemoclaw_intel-openclaw");
-    expect(resolution.bankId).toBe("nemoclaw_intel-anonymous");
+    expect(resolution.bankId).toBe("anonymous");
   });
 
   it("uses static bankId when dynamicBankId is false", () => {
     const resolution = resolveBankIdForKnowledgeTools(
       { sessionKey: "agent:nemoclaw:main" },
-      { dynamicBankId: false, bankId: "shared-team-memory" },
+      { bank: { dynamic: false, id: "shared-team-memory" } },
     );
 
     expect(resolution.identityError).toBeUndefined();
@@ -3527,7 +3153,7 @@ describe("resolveBankIdForKnowledgeTools", () => {
         agentId: "inbound",
         sessionKey: "agent:inbound:msteams:group:19:general@thread.tacv2",
       },
-      { ...userScopedConfig, agentBankMap: { inbound: "ps-technology" } },
+      { ...userScopedConfig, bank: { agentMap: { inbound: "ps-technology" } } },
     );
 
     expect(resolution.identityError).toBeUndefined();
@@ -3547,7 +3173,7 @@ describe("resolveBankIdForKnowledgeTools", () => {
           sessionId: "sess-nemoclaw-group",
         },
       },
-      { ...userScopedConfig, agentBankMap: { inbound: "ps-technology" } },
+      { ...userScopedConfig, bank: { agentMap: { inbound: "ps-technology" } } },
     );
 
     expect(resolution.identityError).toMatch(/missing stable sender identity/);
@@ -3571,7 +3197,7 @@ describe("resolveBankIdForKnowledgeTools", () => {
         agentId: "nemoclaw",
         sessionKey: "agent:nemoclaw:cron:daily-digest",
       },
-      { dynamicBankGranularity: ["agent"], bankIdPrefix: "nemoclaw_intel" },
+      { bank: { granularity: ["agent"] } },
     );
     expect(cronAgentDenied.identityError).toMatch(
       /missing host-prepared memoryAudience/,
@@ -3588,13 +3214,10 @@ describe("resolveBankIdForKnowledgeTools", () => {
           agentId: "main",
         },
       },
-      {
-        dynamicBankGranularity: ["agent", "user"],
-        bankIdPrefix: "owner_bank",
-      },
+      { bank: { granularity: ["agent", "user"] } },
     );
     expect(ownerRes.identityError).toBeUndefined();
-    expect(ownerRes.bankId).toBe("owner_bank-main::agent-user%3Amain");
+    expect(ownerRes.bankId).toBe("main::agent-user%3Amain");
 
     const parentSessionKey = "agent:main:telegram:direct:889900";
     const childSubagentRes = resolveBankIdForKnowledgeTools(
@@ -3611,7 +3234,7 @@ describe("resolveBankIdForKnowledgeTools", () => {
       userScopedConfig,
     );
     expect(childSubagentRes.identityError).toBeUndefined();
-    expect(childSubagentRes.bankId).toBe("nemoclaw_intel-889900");
+    expect(childSubagentRes.bankId).toBe("889900");
   });
 
   it("rejects mismatched memoryAudience agentId against tool context (#13)", () => {
@@ -3643,7 +3266,7 @@ describe("resolveBankIdForKnowledgeTools", () => {
       userScopedConfig,
     );
     expect(allowedNonSession.identityError).toBeUndefined();
-    expect(allowedNonSession.bankId).toBe("nemoclaw_intel-rpc-caller-42");
+    expect(allowedNonSession.bankId).toBe("rpc-caller-42");
 
     const missingSenderNonSession = resolveBankIdForKnowledgeTools(
       {
@@ -3709,162 +3332,6 @@ describe("normalizeAgentBankMap", () => {
 });
 
 // ---------------------------------------------------------------------------
-// senderPrefixPattern — opt-in display-name stripping (#3070)
-// ---------------------------------------------------------------------------
-
-describe("senderPrefixPattern display-name stripping (#3070)", () => {
-  // The pattern is module-global; leaking it would change unrelated tests.
-  afterEach(() => configureSenderPrefixStripping(undefined));
-
-  const cases: Array<{
-    name: string;
-    pattern?: string;
-    input: string;
-    expected: string;
-  }> = [
-    {
-      name: "strips a literal configured display name",
-      pattern: "UserName",
-      input: "UserName: today weather?",
-      expected: "today weather?",
-    },
-    {
-      name: "strips a name-class pattern with spaces",
-      pattern: "[A-Za-z ]{1,20}",
-      input: "Jane Doe: today weather?",
-      expected: "today weather?",
-    },
-    {
-      name: "strips the display name left after the runtime id line",
-      pattern: "UserName",
-      input:
-        "[message_id: om_x100b6d3512c5ccb0c084ad240a38842]\nUserName: today weather?",
-      expected: "today weather?",
-    },
-    {
-      name: "still strips opaque sender ids while enabled",
-      pattern: "UserName",
-      input:
-        "[message_id: om_x100b6d3512c5ccb0c084ad240a38842]\nou_cb923a19: 真实内容",
-      expected: "真实内容",
-    },
-    {
-      name: "leaves non-matching text alone while enabled",
-      pattern: "UserName",
-      input: "计划: 今天修 retain 污染",
-      expected: "计划: 今天修 retain 污染",
-    },
-    {
-      name: "keeps the prefix when unset (default behaviour)",
-      input: "UserName: today weather?",
-      expected: "UserName: today weather?",
-    },
-    {
-      name: "leaves non-matching text alone when unset",
-      input: "计划: 今天修 retain 污染",
-      expected: "计划: 今天修 retain 污染",
-    },
-    {
-      name: "fails closed on an invalid regex",
-      pattern: "([",
-      input: "UserName: today weather?",
-      expected: "UserName: today weather?",
-    },
-    {
-      name: "only strips at the head, not mid-text",
-      pattern: "UserName",
-      input: "weather please\nUserName: again",
-      expected: "weather please\nUserName: again",
-    },
-    {
-      // One call peels one prefix — same semantics the opaque-id regex already
-      // has. The recall path composes two passes (see the test below), so a
-      // doubled prefix still converges there.
-      name: "peels a single prefix per call on a doubled prefix",
-      pattern: "UserName",
-      input: "UserName: UserName: today weather?",
-      expected: "UserName: today weather?",
-    },
-  ];
-
-  for (const { name, pattern, input, expected } of cases) {
-    it(name, () => {
-      configureSenderPrefixStripping(pattern);
-      expect(stripRuntimeEnvelope(input)).toBe(expected);
-    });
-  }
-
-  it("strips the display name out of the recall query", () => {
-    configureSenderPrefixStripping("UserName");
-    expect(extractRecallQuery("UserName: today weather?", undefined)).toBe(
-      "today weather?",
-    );
-    configureSenderPrefixStripping(undefined);
-    expect(extractRecallQuery("UserName: today weather?", undefined)).toBe(
-      "UserName: today weather?",
-    );
-  });
-
-  it("strips the display name out of the reported #3070 Feishu DM shape", () => {
-    const raw =
-      "[message_id: om_x100b6d3512c5ccb0c084ad240a38842]\nUserName: today weather?";
-
-    configureSenderPrefixStripping("UserName");
-    expect(extractRecallQuery(raw, undefined)).toBe("today weather?");
-
-    // Unset, the runtime id line still goes but the display name survives —
-    // the pre-fix behaviour this option exists to opt out of.
-    configureSenderPrefixStripping(undefined);
-    expect(extractRecallQuery(raw, undefined)).toBe("UserName: today weather?");
-  });
-
-  it("strips the display name out of the retained transcript", () => {
-    configureSenderPrefixStripping("UserName");
-    const messages = [
-      { role: "user", content: "UserName: today weather?" },
-      { role: "assistant", content: "Sunny all day." },
-    ];
-    const config: PluginConfig = {
-      dynamicBankId: true,
-      retainRoles: ["user", "assistant"],
-      retainToolCalls: false,
-    };
-    const result = prepareRetentionTranscript(messages, config);
-    expect(result).not.toBeNull();
-    expect(JSON.parse(result!.transcript)).toEqual([
-      { role: "user", content: "today weather?" },
-      { role: "assistant", content: "Sunny all day." },
-    ]);
-  });
-
-  it("is armed by getPluginConfig and ignores blank or invalid values", () => {
-    expect(
-      getPluginConfig(makeApi({ senderPrefixPattern: "  UserName  " }))
-        .senderPrefixPattern,
-    ).toBe("UserName");
-    expect(stripRuntimeEnvelope("UserName: today weather?")).toBe(
-      "today weather?",
-    );
-
-    expect(
-      getPluginConfig(makeApi({ senderPrefixPattern: "   " }))
-        .senderPrefixPattern,
-    ).toBeUndefined();
-    expect(stripRuntimeEnvelope("UserName: today weather?")).toBe(
-      "UserName: today weather?",
-    );
-
-    expect(() =>
-      getPluginConfig(makeApi({ senderPrefixPattern: "([" })),
-    ).not.toThrow();
-    expect(stripRuntimeEnvelope("UserName: today weather?")).toBe(
-      "UserName: today weather?",
-    );
-
-    expect(getPluginConfig(makeApi({})).senderPrefixPattern).toBeUndefined();
-  });
-});
-
 // OpenClaw 2026.8.1 replaced the "(untrusted metadata)" label on every injected
 // inbound context header with a `⟦openclaw:ctx⟧` provenance marker. Both forms
 // have to keep working: hosts on either side of that change are in the field.
@@ -4227,7 +3694,7 @@ describe("filterInternalAndOperationalTurns boundaries", () => {
         syntheticContinuation,
         postCompactionAssistant,
       ],
-      { retainFormat: "json", retainToolCalls: false },
+      { retain: { toolCalls: false } },
       false,
     );
     expect(retained).not.toBeNull();

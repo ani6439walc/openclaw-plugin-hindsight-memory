@@ -79,16 +79,14 @@ beforeEach(async () => {
   const api: OpenClawPluginApi = {
     config: {},
     pluginConfig: {
-      hindsightApiUrl: baseUrl,
-      bankId: "test-bank",
-      dynamicBankId: false,
-      scope: { skipRetainSessions: ["**"] },
-      // 1000 is the floor: getPluginConfig drops anything lower, and the
-      // hook then falls back to the 10s default — which blows this test's
-      // budget rather than exercising the deadline.
-      recallTimeoutMs: 1000,
-      retainQueuePath: join(directory, "queue.jsonl"),
-      logLevel: "error",
+      baseUrl: baseUrl,
+      bank: { id: "test-bank", dynamic: false },
+      retain: {
+        skipSessions: ["**"],
+        queue: { path: join(directory, "queue.jsonl") },
+      },
+      recall: { timeoutMs: 1000 },
+      logging: { level: "error" },
     },
     registerService: (registered) => {
       service = registered;

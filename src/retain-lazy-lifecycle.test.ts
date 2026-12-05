@@ -56,12 +56,10 @@ beforeEach(async () => {
   module.default.register!({
     config: {},
     pluginConfig: {
-      hindsightApiUrl: "http://localhost:8888",
-      agentBankMap: { main: "test-bank" },
-      dynamicBankId: true,
-      retainEveryNTurns: 1,
-      retainQueuePath: queuePath,
-      logLevel: "off",
+      baseUrl: "http://localhost:8888",
+      bank: { agentMap: { main: "test-bank" }, dynamic: true },
+      retain: { everyNTurns: 1, queue: { path: queuePath } },
+      logging: { level: "off" },
     },
     registerService: (registered) => {
       service = registered;
@@ -172,13 +170,10 @@ it("omits provenance-skipped internal turns from subsequent chunked-retain windo
   module.default.register!({
     config: {},
     pluginConfig: {
-      hindsightApiUrl: "http://localhost:8888",
-      agentBankMap: { main: "test-bank" },
-      dynamicBankId: true,
-      retainEveryNTurns: 2,
-      retainOverlapTurns: 0,
-      retainQueuePath: queuePath,
-      logLevel: "off",
+      baseUrl: "http://localhost:8888",
+      bank: { agentMap: { main: "test-bank" }, dynamic: true },
+      retain: { everyNTurns: 2, overlapTurns: 0, queue: { path: queuePath } },
+      logging: { level: "off" },
     },
     on: (event, handler) => {
       if (event === "agent_end") chunkedHook = handler;

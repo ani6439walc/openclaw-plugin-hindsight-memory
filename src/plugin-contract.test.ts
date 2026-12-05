@@ -97,14 +97,16 @@ describe("official OpenClaw plugin contracts", () => {
     const api: Partial<OpenClawPluginApi> = {
       config: {},
       pluginConfig: {
-        hindsightApiUrl: "https://hindsight.test",
-        dynamicBankId: false,
-        bankId: "contract-bank",
-        scope: { skipRecallSessions: ["**"] },
-        retainEveryNTurns: 3,
-        retainQueuePath: queuePath,
-        logLevel: "off",
+        baseUrl: "https://hindsight.test",
+        logging: { level: "off" },
         ...config,
+        bank: { dynamic: false, id: "contract-bank", ...config.bank },
+        recall: { ...config.recall },
+        retain: {
+          everyNTurns: 3,
+          queue: { path: queuePath },
+          ...config.retain,
+        },
       },
       registerService(registered) {
         if (registered.apiVersion === 2) {
@@ -168,22 +170,28 @@ describe("official OpenClaw plugin contracts", () => {
   });
 
   it("uses the host-resolved pluginConfig rather than raw root configuration", async () => {
-    const { api, getPluginConfig } = await register();
+    const { api, getPluginConfig } = await register({
+      recall: { skipSessions: ["**"] },
+    });
     api.config = {
       plugins: {
         entries: {
           "hindsight-memory": {
-            config: { bankId: "unresolved-root-bank", scope: {} },
+            config: {
+              bank: { id: "unresolved-root-bank" },
+              recall: { skipSessions: [] },
+              retain: { skipSessions: [] },
+            },
           },
         },
       },
     };
     expect(getPluginConfig(api as OpenClawPluginApi)).toMatchObject({
-      bankId: "contract-bank",
-      scope: { skipRecallSessions: ["**"] },
+      bank: { id: "contract-bank" },
+      recall: { skipSessions: ["**"] },
     });
     api.pluginConfig = undefined;
-    expect(getPluginConfig(api as OpenClawPluginApi).bankId).not.toBe(
+    expect(getPluginConfig(api as OpenClawPluginApi).bank.id).not.toBe(
       "unresolved-root-bank",
     );
   });
@@ -192,9 +200,8 @@ describe("official OpenClaw plugin contracts", () => {
     "recalls the same channel bank after dispatch (event.channel: %j)",
     async (channel) => {
       const fixture = await register({
-        scope: { skipRetainSessions: ["**"] },
-        dynamicBankId: true,
-        dynamicBankGranularity: ["provider", "channel"],
+        retain: { skipSessions: ["**"] },
+        bank: { dynamic: true, granularity: ["provider", "channel"] },
       });
       await fixture.service.start();
       const recall = vi
@@ -231,9 +238,8 @@ describe("official OpenClaw plugin contracts", () => {
 
   it("infers a Telegram direct sender without leaking dispatch channelId into identity", async () => {
     const fixture = await register({
-      scope: { skipRetainSessions: ["**"] },
-      dynamicBankId: true,
-      dynamicBankGranularity: ["provider", "channel", "user"],
+      retain: { skipSessions: ["**"] },
+      bank: { dynamic: true, granularity: ["provider", "channel", "user"] },
     });
     await fixture.service.start();
     const recall = vi
@@ -254,9 +260,8 @@ describe("official OpenClaw plugin contracts", () => {
 
   it("still skips recall when an explicit dispatch provider disagrees with the session", async () => {
     const fixture = await register({
-      scope: { skipRetainSessions: ["**"] },
-      dynamicBankId: true,
-      dynamicBankGranularity: ["provider", "channel"],
+      retain: { skipSessions: ["**"] },
+      bank: { dynamic: true, granularity: ["provider", "channel"] },
     });
     await fixture.service.start();
     const recall = vi.spyOn(HindsightClient.prototype, "recall");
@@ -276,9 +281,8 @@ describe("official OpenClaw plugin contracts", () => {
     "defers ambiguous dispatch identity until the prompt hook (%s)",
     async (sessionKey) => {
       const fixture = await register({
-        scope: { skipRetainSessions: ["**"] },
-        dynamicBankId: true,
-        dynamicBankGranularity: ["agent", "provider", "channel"],
+        retain: { skipSessions: ["**"] },
+        bank: { dynamic: true, granularity: ["agent", "provider", "channel"] },
       });
       await fixture.service.start();
       const recall = vi
@@ -311,8 +315,8 @@ describe("official OpenClaw plugin contracts", () => {
     "uses minTriggerChars=%s for current input %j",
     async (minimum, input, expected) => {
       const fixture = await register({
-        scope: { skipRetainSessions: ["**"] },
-        minTriggerChars: minimum,
+        retain: { skipSessions: ["**"] },
+        recall: { minTriggerChars: minimum },
       });
       await fixture.service.start();
       const recall = vi
@@ -332,7 +336,7 @@ describe("official OpenClaw plugin contracts", () => {
   );
 
   it("treats an explicitly empty currentUserMessage as a non-text request", async () => {
-    const fixture = await register({ scope: { skipRetainSessions: ["**"] } });
+    const fixture = await register({ retain: { skipSessions: ["**"] } });
     await fixture.service.start();
     const recall = vi.spyOn(HindsightClient.prototype, "recall");
     const event: PromptEvent & { rawMessage: string } = {
@@ -348,7 +352,7 @@ describe("official OpenClaw plugin contracts", () => {
   });
 
   it("recalls the current user text instead of prompt history or adapter fields", async () => {
-    const fixture = await register({ scope: { skipRetainSessions: ["**"] } });
+    const fixture = await register({ retain: { skipSessions: ["**"] } });
     await fixture.service.start();
     const recall = vi
       .spyOn(HindsightClient.prototype, "recall")
@@ -369,7 +373,7 @@ describe("official OpenClaw plugin contracts", () => {
   });
 
   it("falls back to the prompt only when currentUserMessage is omitted", async () => {
-    const fixture = await register({ scope: { skipRetainSessions: ["**"] } });
+    const fixture = await register({ retain: { skipSessions: ["**"] } });
     await fixture.service.start();
     const recall = vi
       .spyOn(HindsightClient.prototype, "recall")
@@ -649,10 +653,9 @@ describe("official OpenClaw plugin contracts", () => {
       "blocks recall, retain, and sender cache seeding for $label",
       async ({ prompt, granularity }) => {
         const fixture = await register({
-          dynamicBankId: true,
-          dynamicBankGranularity: granularity,
-          scope: {},
-          retainEveryNTurns: 1,
+          bank: { dynamic: true, granularity: granularity },
+          recall: { skipSessions: [] },
+          retain: { skipSessions: [], everyNTurns: 1 },
         });
         await fixture.service.start();
         const recall = vi
@@ -712,10 +715,7 @@ describe("official OpenClaw plugin contracts", () => {
         expect(
           fixture.resolveAndCacheIdentity({
             sessionKey,
-            pluginConfig: {
-              dynamicBankId: true,
-              dynamicBankGranularity: granularity,
-            },
+            pluginConfig: { bank: { dynamic: true, granularity: granularity } },
           }).resolvedCtx?.senderId,
         ).toBeUndefined();
       },
@@ -723,10 +723,9 @@ describe("official OpenClaw plugin contracts", () => {
 
     it("selects the expected bank from ctx.channelContext.sender.id and trusted before_dispatch cache", async () => {
       const fixture = await register({
-        dynamicBankId: true,
-        dynamicBankGranularity: ["agent", "channel", "user"],
-        scope: {},
-        retainEveryNTurns: 1,
+        bank: { dynamic: true, granularity: ["agent", "channel", "user"] },
+        recall: { skipSessions: [] },
+        retain: { skipSessions: [], everyNTurns: 1 },
       });
       await fixture.service.start();
       const recall = vi
@@ -792,11 +791,9 @@ describe("official OpenClaw plugin contracts", () => {
 
     it("never allows conflicting prompt text to override a trusted host sender", async () => {
       const fixture = await register({
-        dynamicBankId: true,
-        dynamicBankGranularity: ["user"],
-        bankIdPrefix: "synthetic",
-        scope: {},
-        retainEveryNTurns: 1,
+        bank: { dynamic: true, granularity: ["user"] },
+        recall: { skipSessions: [] },
+        retain: { skipSessions: [], everyNTurns: 1 },
       });
       await fixture.service.start();
       const recall = vi
@@ -820,7 +817,7 @@ describe("official OpenClaw plugin contracts", () => {
       );
 
       expect(recall).toHaveBeenCalledOnce();
-      expect(recall.mock.calls[0][0]).toBe("synthetic-synthetic-real-sender");
+      expect(recall.mock.calls[0][0]).toBe("synthetic-real-sender");
     });
 
     it("preserves static banks, agentBankMap, operational sessions, and Telegram direct mismatch guards", async () => {
@@ -830,9 +827,8 @@ describe("official OpenClaw plugin contracts", () => {
 
       // Static bank works without senderId
       const staticFixture = await register({
-        dynamicBankId: false,
-        bankId: "synthetic-static-bank",
-        scope: { skipRetainSessions: ["**"] },
+        bank: { dynamic: false, id: "synthetic-static-bank" },
+        retain: { skipSessions: ["**"] },
       });
       await staticFixture.service.start();
       await staticFixture.hook("before_prompt_build")(
@@ -852,10 +848,12 @@ describe("official OpenClaw plugin contracts", () => {
 
       // agentBankMap works without senderId
       const mappedFixture = await register({
-        dynamicBankId: true,
-        dynamicBankGranularity: ["user"],
-        agentBankMap: { curator: "synthetic-mapped-bank" },
-        scope: { skipRetainSessions: ["**"] },
+        bank: {
+          dynamic: true,
+          granularity: ["user"],
+          agentMap: { curator: "synthetic-mapped-bank" },
+        },
+        retain: { skipSessions: ["**"] },
       });
       await mappedFixture.service.start();
       await mappedFixture.hook("before_prompt_build")(
@@ -875,8 +873,8 @@ describe("official OpenClaw plugin contracts", () => {
 
       // Operational cron session works with default granularity
       const opFixture = await register({
-        dynamicBankId: true,
-        scope: { skipRetainSessions: ["**"] },
+        bank: { dynamic: true },
+        retain: { skipSessions: ["**"] },
       });
       await opFixture.service.start();
       await opFixture.hook("before_prompt_build")(
@@ -919,16 +917,13 @@ describe("official OpenClaw plugin contracts", () => {
       const secretPrompt =
         "PRIVATE_SYNTHETIC_PROMPT_BODY_DO_NOT_LOG remember my rotation key";
       const secretApiToken = "hs_secret_synthetic_api_token_999";
-      const targetVictimBank = "synthetic-bank-victim-user-id";
 
       const fixture = await register({
-        dynamicBankId: true,
-        dynamicBankGranularity: ["user"],
-        bankIdPrefix: "synthetic-bank",
-        hindsightApiToken: secretApiToken,
-        scope: {},
-        logLevel: "debug",
-        debug: true,
+        bank: { dynamic: true, granularity: ["user"] },
+        apiKey: secretApiToken,
+        recall: { skipSessions: [] },
+        retain: { skipSessions: [] },
+        logging: { level: "debug" },
       });
       await fixture.service.start();
 
@@ -960,7 +955,6 @@ describe("official OpenClaw plugin contracts", () => {
       );
       expect(combinedLogs).not.toContain("PRIVATE_SYNTHETIC_PROMPT_BODY");
       expect(combinedLogs).not.toContain(secretApiToken);
-      expect(combinedLogs).not.toContain(targetVictimBank);
       expect(combinedLogs).not.toContain("victim-user-id");
     });
   });

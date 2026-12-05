@@ -19,7 +19,7 @@ function makeEntry(bankId: string, sessionId: string): BackfillPlanEntry {
     sessionId,
     bankId,
     documentId: `backfill::${bankId}::${sessionId}`,
-    transcript: "[role: user]\nhello\n[user:end]",
+    transcript: JSON.stringify([{ role: "user", content: "hello" }]),
     messageCount: 1,
   };
 }
@@ -180,10 +180,10 @@ describe("backfill helpers", () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     await expect(
-      createBackfillRuntime({ hindsightApiUrl: " " }, undefined, "token", {
+      createBackfillRuntime({ baseUrl: " " }, undefined, "token", {
         env: { HINDSIGHT_API_URL: " " },
       }),
-    ).rejects.toThrow(/hindsightApiUrl or set HINDSIGHT_API_URL/);
+    ).rejects.toThrow(/baseUrl or set HINDSIGHT_API_URL/);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -192,7 +192,7 @@ describe("backfill helpers", () => {
     const options = {
       env: { HINDSIGHT_API_URL: " https://env.example.test " },
     };
-    const config = { hindsightApiUrl: " https://config.example.test " };
+    const config = { baseUrl: " https://config.example.test " };
     expect(
       (
         await createBackfillRuntime(
@@ -210,7 +210,7 @@ describe("backfill helpers", () => {
     expect(
       (
         await createBackfillRuntime(
-          { hindsightApiUrl: " " },
+          { baseUrl: " " },
           undefined,
           undefined,
           options,
@@ -241,16 +241,27 @@ describe("backfill helpers", () => {
     );
   });
 
-  it("resolves hindsightApiToken SecretRef via resolveSecret callback and .env fallback", async () => {
+  it("uses the token environment fallback when no key is configured", async () => {
+    const { createBackfillRuntime } = await import("./backfill.js");
+    const env = {
+      HINDSIGHT_API_TOKEN: "fallback",
+      HINDSIGHT_API_URL: "https://hindsight.test",
+    };
+    expect(
+      await createBackfillRuntime({}, undefined, undefined, { env }),
+    ).toEqual({ apiUrl: env.HINDSIGHT_API_URL, apiToken: "fallback" });
+  });
+
+  it("resolves apiKey SecretRef via resolveSecret callback and .env fallback", async () => {
     const { createBackfillRuntime } = await import("./backfill.js");
     const secretRef = {
-      source: "env",
+      source: "env" as const,
       provider: "default",
       id: "HINDSIGHT_API_TOKEN",
     };
     const pluginConfig = {
-      hindsightApiUrl: "https://hindsight.example.test",
-      hindsightApiToken: secretRef as unknown as string,
+      baseUrl: "https://hindsight.example.test",
+      apiKey: secretRef,
     } satisfies PluginConfig;
 
     const resolveSecret = vi.fn(async () => "host-resolved-token");
@@ -260,7 +271,7 @@ describe("backfill helpers", () => {
       undefined,
       { resolveSecret },
     );
-    expect(resolveSecret).toHaveBeenCalledWith("hindsightApiToken");
+    expect(resolveSecret).toHaveBeenCalledWith("apiKey");
     expect(viaHost.apiToken).toBe("host-resolved-token");
 
     const root = mkdtempSync(join(tmpdir(), "hindsight-backfill-dotenv-"));
@@ -290,15 +301,15 @@ describe("backfill helpers", () => {
     expect(overridden.apiToken).toBe("explicit-cli-token");
   });
 
-  it("fails closed when hindsightApiToken SecretRef cannot be resolved", async () => {
+  it("fails closed when apiKey SecretRef cannot be resolved", async () => {
     const { createBackfillRuntime } = await import("./backfill.js");
     const pluginConfig = {
-      hindsightApiUrl: "https://hindsight.example.test",
-      hindsightApiToken: {
-        source: "env",
+      baseUrl: "https://hindsight.example.test",
+      apiKey: {
+        source: "env" as const,
         provider: "default",
         id: "UNSET_HINDSIGHT_API_TOKEN",
-      } as unknown as string,
+      },
     } satisfies PluginConfig;
 
     await expect(
@@ -316,7 +327,10 @@ describe("backfill helpers", () => {
           secrets: {
             defaults: { env: "restricted" },
             providers: {
-              restricted: { source: "env", allowlist: ["ALLOWED_TOKEN"] },
+              restricted: {
+                source: "env" as const,
+                allowlist: ["ALLOWED_TOKEN"],
+              },
             },
           },
         }),
@@ -329,11 +343,11 @@ describe("backfill helpers", () => {
       );
 
       const blockedConfig = {
-        hindsightApiUrl: "https://hindsight.example.test",
-        hindsightApiToken: {
-          source: "env",
+        baseUrl: "https://hindsight.example.test",
+        apiKey: {
+          source: "env" as const,
           id: "BLOCKED_TOKEN",
-        } as unknown as string,
+        },
       } satisfies PluginConfig;
       await expect(
         createBackfillRuntime(blockedConfig, undefined, undefined, {
@@ -343,11 +357,11 @@ describe("backfill helpers", () => {
       ).rejects.toThrow(/not allowlisted/);
 
       const allowedConfig = {
-        hindsightApiUrl: "https://hindsight.example.test",
-        hindsightApiToken: {
-          source: "env",
+        baseUrl: "https://hindsight.example.test",
+        apiKey: {
+          source: "env" as const,
           id: "ALLOWED_TOKEN",
-        } as unknown as string,
+        },
       } satisfies PluginConfig;
       const runtime = await createBackfillRuntime(
         allowedConfig,
