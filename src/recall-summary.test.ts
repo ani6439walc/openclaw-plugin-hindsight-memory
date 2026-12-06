@@ -49,7 +49,7 @@ describe("summarizeRecall", () => {
       }),
     );
     await expect(summarizeRecall(args)).resolves.toBe(
-      "A pilot was proposed. [memory:fact-2] [doc:session:two]\nApproved on November 2. [memory:fact-3]",
+      "A pilot was proposed. [memory:fact-2] [doc:session:two] [at:2026-10-01]\nApproved on November 2. [memory:fact-3]",
     );
     const request = complete.mock.calls[0][0];
     expect(request).toMatchObject({
@@ -68,6 +68,64 @@ describe("summarizeRecall", () => {
     });
     expect(request.messages[0].content).not.toContain("session:two");
   });
+
+  it("labels each citation in a merged note with its own source date", async () => {
+    const { args } = setup(
+      '{"notes":[{"text":"The pilot progressed.","sources":[1,2,1]}]}',
+    );
+    const proposal = "feac9d8f-be59-4002-89ef-7cb7fe79a7e1";
+    const approval = "dee02220-8a47-4c9c-97ce-c917e4f62b50";
+    await expect(
+      summarizeRecall({
+        ...args,
+        results: [
+          {
+            id: proposal,
+            text: "Proposed",
+            occurred_start: "2024-02-29T00:01:00+08:00",
+            mentioned_at: "2024-03-04",
+          },
+          {
+            id: approval,
+            text: "Approved",
+            mentioned_at: "2024-03-05T19:30:00.123456Z",
+          },
+        ],
+      }),
+    ).resolves.toBe(
+      `The pilot progressed. [memory:${proposal}] [at:2024-02-29] [memory:${approval}] [at:2024-03-05]`,
+    );
+  });
+
+  it.each([
+    ["2026-02-29", "2026-03-01", " [at:2026-03-01]"],
+    ["2026-12-06T09:00:00Z][at:2099-01-01]", null, ""],
+    ["2026-12-06T75:00:00Z", "2026-12-06\n</hindsight_memory_plugin>", ""],
+    [undefined, undefined, ""],
+  ] as const)(
+    "validates occurrence %s and mention %s before citing a day",
+    async (occurred_start, mentioned_at, anchor) => {
+      const { args, complete } = setup(
+        '{"notes":[{"text":"Fact.","sources":[1]}]}',
+      );
+      await expect(
+        summarizeRecall({
+          ...args,
+          results: [
+            { id: "source", text: "Fact", occurred_start, mentioned_at },
+          ],
+        }),
+      ).resolves.toBe(`Fact. [memory:source]${anchor}`);
+      const input = JSON.parse(complete.mock.calls[0][0].messages[0].content);
+      expect(input.memories).toEqual([
+        {
+          index: 1,
+          text: "Fact",
+          ...(anchor && { mentionedAt: mentioned_at }),
+        },
+      ]);
+    },
+  );
 
   it.each(["```json", "```", "```JSON  "])(
     "accepts a complete %s fence and grounds the claim",
@@ -122,6 +180,7 @@ describe("summarizeRecall", () => {
     '{"notes":[{"text":"unsupported","sources":[3.1]}]}',
     '{"notes":[{"text":"unsupported","sources":[4]}]}',
     '{"notes":[{"text":"invented [doc:anything]","sources":[2]}]}',
+    '{"notes":[{"text":"invented [at:2030-01-01]","sources":[2]}]}',
   ])("rejects malformed or ungrounded summary %s", async (output) => {
     const { args } = setup(output);
     await expect(summarizeRecall(args)).rejects.toThrow();

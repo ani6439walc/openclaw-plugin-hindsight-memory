@@ -33,6 +33,7 @@ import {
   type TurnContextContribution,
 } from "./turn-context-registry.js";
 import { RetainQueue } from "./retain-queue.js";
+import { recallDates } from "./recall-dates.js";
 import { compileSessionPatterns } from "./session-patterns.js";
 import { shouldSkipSession } from "./session-scope.js";
 import {
@@ -953,12 +954,11 @@ export async function flushRetainQueue(
 
 const RAW_RECALL_PREAMBLE =
   "Retrieved memories from past conversations. Use only the entries that help answer the current request.";
-const SUMMARY_RECALL_PREAMBLE =
-  "Summary of past conversations selected for this request.";
+const SUMMARY_RECALL_PREAMBLE = "Selected memories from past conversations.";
 const CORRECTION_GUIDANCE =
-  "Give the user's latest explicit correction precedence over older memories.";
+  "The user's latest explicit instructions and corrections take precedence over older memories.";
 const SUMMARY_LOOKUP_GUIDANCE =
-  'If a detail that matters to the answer is missing or unclear, use memory_recall with {"memory_id":"ID"}. Use the value after memory: in the note’s citation as the ID.';
+  'This summary is lossy. Do not guess or invent missing details such as file paths, flags, commands, or exact configuration values. If you need an exact detail from a recalled memory, call memory_recall({"memory_id":"ID"}) using the UUID after memory: in its citation. Verify current state against live evidence when needed.';
 
 export function formatCurrentTimeForRecall(
   date = new Date(),
@@ -3010,10 +3010,13 @@ export function formatMemories(results: MemoryResult[]): string {
   return results
     .map((r) => {
       const type = r.type ? ` [${r.type}]` : "";
-      const date = r.mentioned_at ? ` (${r.mentioned_at})` : "";
-      const occurred = formatOccurredWindow(r.occurred_start, r.occurred_end);
+      const dates = recallDates(r);
+      const date = dates.mentioned ? ` (${dates.mentioned})` : "";
+      const occurred = formatOccurredWindow(dates.start, dates.end);
       const doc = r.document_id ? ` [doc:${r.document_id}]` : "";
-      return `- ${r.text}${type}${date}${occurred}${doc}`;
+      return [`- ${r.text}${type}${date}${occurred}${doc}`, dates.anchor]
+        .filter(Boolean)
+        .join(" ");
     })
     .join("\n\n");
 }
@@ -4292,9 +4295,9 @@ function registerPlugin(api: OpenClawPluginApi) {
 
         const preamble =
           pluginConfig.recall.preamble ??
-          `${hasSummary ? SUMMARY_RECALL_PREAMBLE : RAW_RECALL_PREAMBLE} ${CORRECTION_GUIDANCE}`;
+          (hasSummary ? SUMMARY_RECALL_PREAMBLE : RAW_RECALL_PREAMBLE);
         const contextMessage = `<hindsight_memory_plugin>
-${preamble}${hasSummary ? " " + SUMMARY_LOOKUP_GUIDANCE : ""}
+${preamble} ${CORRECTION_GUIDANCE}${hasSummary ? " " + SUMMARY_LOOKUP_GUIDANCE : ""}
 ${formatCurrentTimeForRecall(new Date(), api.config?.agents?.defaults?.userTimezone)}
 
 ${memoriesFormatted}

@@ -4,6 +4,7 @@ import {
   resolveAgentEffectiveModelPrimary,
 } from "openclaw/plugin-sdk/agent-runtime";
 import type { MemoryResult, OpenClawPluginApi } from "./types.js";
+import { recallDates } from "./recall-dates.js";
 
 interface RecallSummaryOptions {
   api: OpenClawPluginApi;
@@ -49,6 +50,7 @@ function formatSource(result: MemoryResult): string {
   return [
     result.id && field("memory", result.id),
     result.document_id && field("doc", result.document_id),
+    recallDates(result).anchor,
   ]
     .filter(Boolean)
     .join(" ");
@@ -78,7 +80,7 @@ function renderSummary(
         !("text" in note) ||
         typeof note.text !== "string" ||
         !note.text.trim() ||
-        /\[(?:memory|doc):/i.test(note.text) ||
+        /\[(?:memory|doc|at):/i.test(note.text) ||
         !("sources" in note) ||
         !Array.isArray(note.sources) ||
         !note.sources.length
@@ -135,14 +137,17 @@ export async function summarizeRecall({
         role: "user",
         content: JSON.stringify({
           latestUserMessage,
-          memories: results.map((r, i) => ({
-            index: i + 1,
-            text: r.text,
-            type: r.type,
-            mentionedAt: r.mentioned_at,
-            occurredStart: r.occurred_start,
-            occurredEnd: r.occurred_end,
-          })),
+          memories: results.map((r, i) => {
+            const dates = recallDates(r);
+            return {
+              index: i + 1,
+              text: r.text,
+              type: r.type,
+              mentionedAt: dates.mentioned,
+              occurredStart: dates.start,
+              occurredEnd: dates.end,
+            };
+          }),
         }),
       },
     ],

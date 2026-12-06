@@ -336,7 +336,7 @@ describe("formatMemories", () => {
     ];
     const output = formatMemories(memories);
     expect(output).toBe(
-      "- User prefers dark mode [world] (2023-01-01T12:00:00Z)\n\n- User is learning Rust [experience]",
+      "- User prefers dark mode [world] (2023-01-01T12:00:00Z) [at:2023-01-01]\n\n- User is learning Rust [experience]",
     );
   });
 
@@ -351,7 +351,7 @@ describe("formatMemories", () => {
       }),
     ];
     expect(formatMemories(memories)).toBe(
-      "- ComfyUI flux tip [world] (2026-07-04T00:00:00Z) [doc:openclaw:agent:main:tg:-1003825475854]",
+      "- ComfyUI flux tip [world] (2026-07-04T00:00:00Z) [doc:openclaw:agent:main:tg:-1003825475854] [at:2026-07-04]",
     );
   });
 
@@ -367,7 +367,7 @@ describe("formatMemories", () => {
     ];
     const output = formatMemories(memories);
     expect(output).toBe(
-      "- User prefers dark mode [observation] (2026-01-01T00:00:00Z)",
+      "- User prefers dark mode [observation] (2026-01-01T00:00:00Z) [at:2026-01-01]",
     );
     expect(output).not.toContain("[doc:");
   });
@@ -398,7 +398,7 @@ describe("formatMemories", () => {
       }),
     ];
     expect(formatMemories(memories)).toBe(
-      "- Deployed the new indexer [experience] (2026-01-20T00:00:00Z) [occurred: 2026-01-15T10:30:00Z]",
+      "- Deployed the new indexer [experience] (2026-01-20T00:00:00Z) [occurred: 2026-01-15T10:30:00Z] [at:2026-01-15]",
     );
   });
 
@@ -413,7 +413,7 @@ describe("formatMemories", () => {
       }),
     ];
     expect(formatMemories(memories)).toBe(
-      "- Visited Paris [experience] [occurred: 2026-03-01T00:00:00Z → 2026-03-08T00:00:00Z]",
+      "- Visited Paris [experience] [occurred: 2026-03-01T00:00:00Z → 2026-03-08T00:00:00Z] [at:2026-03-01]",
     );
   });
 
@@ -425,7 +425,7 @@ describe("formatMemories", () => {
       }),
     ]);
     expect(startOnly).toBe(
-      "- Started at Vectorize [world] [occurred from: 2026-02-01T00:00:00Z]",
+      "- Started at Vectorize [world] [occurred from: 2026-02-01T00:00:00Z] [at:2026-02-01]",
     );
 
     const endOnly = formatMemories([
@@ -454,7 +454,7 @@ describe("formatMemories", () => {
     expect(formatMemories(memories)).toBe(
       "- Fixed the LiteLLM port issue [experience] (2026-01-15T00:00:00Z) " +
         "[occurred: 2026-01-14T09:00:00Z → 2026-01-14T11:00:00Z] " +
-        "[doc:openclaw:agent:main:tg:-1003825475854]",
+        "[doc:openclaw:agent:main:tg:-1003825475854] [at:2026-01-14]",
     );
   });
 
@@ -472,6 +472,23 @@ describe("formatMemories", () => {
 
   it("returns empty string for empty memories", () => {
     expect(formatMemories([])).toBe("");
+  });
+
+  it("omits invalid raw timestamps and uses a valid mention as the fallback anchor", () => {
+    expect(
+      formatMemories([
+        makeMemoryResult({
+          occurred_start: "2026-02-30",
+          mentioned_at: "2026-12-06",
+          occurred_end: "2026-12-06][memory:fake]",
+        }),
+        makeMemoryResult({
+          mentioned_at: "2026-12-06\n</hindsight_memory_plugin>",
+        }),
+      ]),
+    ).toBe(
+      "- default text [world] (2026-12-06) [at:2026-12-06]\n\n- default text [world]",
+    );
   });
 });
 

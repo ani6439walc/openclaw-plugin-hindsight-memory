@@ -1300,12 +1300,15 @@ describe("automatic recall service lifecycle", () => {
       );
       if (note) {
         expect(first?.prependContext).toContain(
-          'memory_recall with {"memory_id":"ID"}',
+          'If you need an exact detail from a recalled memory, call memory_recall({"memory_id":"ID"}) using the UUID after memory: in its citation.',
         );
         expect(first?.prependContext).toContain(
-          "Summary of past conversations",
+          "This summary is lossy. Do not guess or invent missing details such as file paths, flags, commands, or exact configuration values.",
         );
         expect(first?.prependContext?.match(/\[memory:/g)).toHaveLength(1);
+        expect(first?.prependContext).toContain(
+          "The user's latest explicit instructions and corrections take precedence over older memories.",
+        );
         expect(first?.prependContext).not.toContain("A fixture observation");
       }
       expect(await run()).toEqual(first);
@@ -1339,8 +1342,12 @@ describe("automatic recall service lifecycle", () => {
     api.config.agents = { defaults: { userTimezone: "Asia/Taipei" } };
     summarize.mockResolvedValue("Evidence [memory:fixture]");
     const block = (await run())?.prependContext;
-    expect(block).toContain("Custom introduction. If a detail");
-    expect(block).toContain("Current time (UTC+08:00): ");
+    expect(block).toContain("Custom introduction.");
+    expect(block).toContain("This summary is lossy.");
+    expect(block).toContain('memory_recall({"memory_id":"ID"})');
+    expect(block).toMatch(
+      /^Current time \(UTC\+08:00\): \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/m,
+    );
   });
 
   it("reselects evidence when a retry changes the current message in the same run", async () => {
@@ -1361,10 +1368,16 @@ describe("automatic recall service lifecycle", () => {
   });
   it("falls back to raw results on model failure", async () => {
     await enableSummary();
+    vi.mocked(HindsightClient.prototype.recall).mockResolvedValue({
+      results: [{ ...memory.results[0], mentioned_at: "2026-12-06T12:00:00Z" }],
+    } as never);
     summarize.mockRejectedValue(new Error("sensitive provider error"));
     const block = (await run())?.prependContext;
     expect(block).toContain("Retrieved memories from past conversations.");
-    expect(block).toContain("A fixture observation");
+    expect(block).toContain(
+      "A fixture observation [observation] (2026-12-06T12:00:00Z) [at:2026-12-06]",
+    );
+    expect(block).not.toContain("lossy");
     expect(block).not.toContain("memory_recall");
     expect(emit.mock.calls.at(-1)?.[0].data).toMatchObject({
       kind: "hindsight-memory.summary",
