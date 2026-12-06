@@ -17,7 +17,7 @@ alongside it. This README does not assume the fork is published to npm.
 
 ## Quick Start
 
-Requires OpenClaw `2026.12.1`, Node.js `>=24.16.0 <25 || >=26.1.0`,
+Requires OpenClaw `2026.12.2`, Node.js `>=24.16.0 <25 || >=26.1.0`,
 and `pnpm@12.8.1` (matching `package.json`).
 
 Build and check the package:
@@ -37,7 +37,7 @@ OpenClaw configuration first, then install the archive produced above (adjust th
 version after updates):
 
 ```bash
-openclaw plugins install npm-pack:/tmp/hindsight-memory-2026.12.1.tgz --force
+openclaw plugins install npm-pack:/tmp/hindsight-memory-2026.12.2.tgz --force
 
 # Use your server's base URL, or set HINDSIGHT_API_URL in the Gateway environment.
 openclaw config set plugins.entries.hindsight-memory.config.baseUrl https://hindsight.example.com
@@ -412,7 +412,7 @@ Recall queries and retained transcripts strip complete Context Engine, Hindsight
 
 ## OpenClaw compatibility
 
-This fork builds against the official OpenClaw `2026.12.1` SDK and declares that
+This fork builds against the official OpenClaw `2026.12.2` SDK and declares that
 exact peer dependency. Older hosts are not supported by this release.
 
 The entry uses `definePluginEntry` from `openclaw/plugin-sdk/plugin-entry` and

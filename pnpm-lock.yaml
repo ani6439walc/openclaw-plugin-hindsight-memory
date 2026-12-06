@@ -172,18 +172,18 @@ importers:
         specifier: 0.1.1
         version: 0.1.1
       '@vectorize-io/hindsight-client':
-        specifier: 1.3.0
-        version: 1.3.0
+        specifier: 1.3.1
+        version: 1.3.1
       openclaw:
-        specifier: 2026.12.1
-        version: 2026.12.1(@opentelemetry/api@1.10.0)(google-auth-library@10.9.1)
+        specifier: 2026.12.2
+        version: 2026.12.2(@opentelemetry/api@1.10.0)(google-auth-library@10.9.1)
     devDependencies:
       '@openclaw/proxyline':
         specifier: 0.4.1
         version: 0.4.1(undici@8.12.4)
       prettier:
-        specifier: 3.10.1
-        version: 3.10.1
+        specifier: 3.10.2
+        version: 3.10.2
       typescript:
         specifier: 7.0.2
         version: 7.0.2
@@ -528,8 +528,8 @@ packages:
     resolution: {integrity: sha512-juG5VWh4qAivzTAeMzvY9xs9HY5rAcr2E4I7tiSSCokRFi7XIZCAu92ZkSTsIj1OPceCifL3cpfteP3pDT9/QQ==}
     engines: {node: '>=14.0.0'}
 
-  '@openclaw/ai@2026.12.1':
-    resolution: {integrity: sha512-CIGjT6a7PRAZwvtnWZS2YR74IYVJy0o3LNsA1jrUzQwZZnOsR1pYxl1U9cYuAh9poJc0FvS/QW2t2z0JF3rO+A==}
+  '@openclaw/ai@2026.12.2':
+    resolution: {integrity: sha512-V79yoza7X36dRuDvvBUnMaD6WJPEUyPYGB9aG/P2RbExHNk39SsML6X17DscerC+qpE4goMwt7ews6A3sxUt5w==}
     engines: {node: '>=22.19.0'}
     peerDependencies:
       '@opentelemetry/api': ^1.9.0
@@ -1160,8 +1160,8 @@ packages:
   '@vectorize-io/hindsight-client@0.6.2':
     resolution: {integrity: sha512-bymmlMWI1z0zOjgY+wRMLudNxzqcW20VHMtyV3QLhwJm63NeQN/nEZ4plWPR0p28DffaUM5nk2VSxzQljN+Mow==}
 
-  '@vectorize-io/hindsight-client@1.3.0':
-    resolution: {integrity: sha512-cfsefMNn5uvrH2CE0643rhMRuTLeeTZ5NleZMQ313TpH341pczUKSvDMQJnRSPcQ2/jUa2nA5yey4Al/NWocMA==}
+  '@vectorize-io/hindsight-client@1.3.1':
+    resolution: {integrity: sha512-Ph4K4XoBpeI56T+3WdEcT8myPBm3kABKAFubjL/iZyyWSPwuntrV0eaZ8VW0T9WfXKxsApxIZQd7oPAxoXo7MQ==}
 
   '@vitest/mocker@5.0.5':
     resolution: {integrity: sha512-xLL3lkDegJZw+MGoGaCCsFayDZthGgpAtr3Vziyfc4p7xH89K7KRPcRBBh/kEYm0Aqkt5DtTmkYpBtRV/FrHZg==}
@@ -2055,8 +2055,8 @@ packages:
       zod:
         optional: true
 
-  openclaw@2026.12.1:
-    resolution: {integrity: sha512-Q7cZpHrc9cpDloKHQBMS05Lia0I6q3ZRn8QmFyOoDjs8oGCfb7apeFe8bMiR9U9Kwl+IHP52dSH+49V6QjJSeA==}
+  openclaw@2026.12.2:
+    resolution: {integrity: sha512-+XmyPxA8GjIZvSwkkYpTdhmAtUjY0Ho1eTNcj5aAO9ZF37HTmLUGwaz3hmWY4pjaxVwNwkjtdUMHq/ztbjuajw==}
     engines: {node: '>=24.16.0 <25 || >=26.1.0'}
     hasBin: true
     bundledDependencies:
@@ -2190,8 +2190,8 @@ packages:
     resolution: {integrity: sha512-9ZhXKM/rw350N1ovuWHbGxnGh/SNJ4cnxHiM0rxE4VN41wsg8P8zWn9hv/buK00RP4WvlOyr/RBDiptyxVbkZQ==}
     engines: {node: '>=0.10.0'}
 
-  prettier@3.10.1:
-    resolution: {integrity: sha512-70vp3ZUYoPlFbF9uiTdXHUUCGEIp7d4+6p+8DYbkm2jP7x/3i/paXVF6dopSI3zd/CEitrZN1rc4i85xWmmXlg==}
+  prettier@3.10.2:
+    resolution: {integrity: sha512-VQGIFOC0JNYLvfT57+Tre9wvgpc1Njx0JcnTDwRD6IFQGPTfPMghvi2A7gSwa/I0emKTK4KpBIN4mWYHyCDNDQ==}
     engines: {node: '>=14'}
     hasBin: true
 
@@ -2853,17 +2853,23 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@lydell/node-pty-darwin-arm64@1.2.0-beta.18': {}
+  '@lydell/node-pty-darwin-arm64@1.2.0-beta.18':
+    optional: true
 
-  '@lydell/node-pty-darwin-x64@1.2.0-beta.18': {}
+  '@lydell/node-pty-darwin-x64@1.2.0-beta.18':
+    optional: true
 
-  '@lydell/node-pty-linux-arm64@1.2.0-beta.18': {}
+  '@lydell/node-pty-linux-arm64@1.2.0-beta.18':
+    optional: true
 
-  '@lydell/node-pty-linux-x64@1.2.0-beta.18': {}
+  '@lydell/node-pty-linux-x64@1.2.0-beta.18':
+    optional: true
 
-  '@lydell/node-pty-win32-arm64@1.2.0-beta.18': {}
+  '@lydell/node-pty-win32-arm64@1.2.0-beta.18':
+    optional: true
 
-  '@lydell/node-pty-win32-x64@1.2.0-beta.18': {}
+  '@lydell/node-pty-win32-x64@1.2.0-beta.18':
+    optional: true
 
   '@lydell/node-pty@1.2.0-beta.18':
     optionalDependencies:
@@ -2923,7 +2929,7 @@ snapshots:
 
   '@mozilla/readability@0.6.0': {}
 
-  '@openclaw/ai@2026.12.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@opentelemetry/api@1.10.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.22.0)':
+  '@openclaw/ai@2026.12.2(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@opentelemetry/api@1.10.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.22.0)':
     dependencies:
       '@anthropic-ai/sdk': 0.137.0(zod@4.6.7)
       '@google/genai': 2.32.0(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))
@@ -2948,25 +2954,35 @@ snapshots:
       - utf-8-validate
       - ws
 
-  '@openclaw/fs-safe-darwin-arm64@0.28.2': {}
+  '@openclaw/fs-safe-darwin-arm64@0.28.2':
+    optional: true
 
-  '@openclaw/fs-safe-darwin-x64@0.28.2': {}
+  '@openclaw/fs-safe-darwin-x64@0.28.2':
+    optional: true
 
-  '@openclaw/fs-safe-freebsd-arm64@0.28.2': {}
+  '@openclaw/fs-safe-freebsd-arm64@0.28.2':
+    optional: true
 
-  '@openclaw/fs-safe-freebsd-x64@0.28.2': {}
+  '@openclaw/fs-safe-freebsd-x64@0.28.2':
+    optional: true
 
-  '@openclaw/fs-safe-linux-arm64-gnu@0.28.2': {}
+  '@openclaw/fs-safe-linux-arm64-gnu@0.28.2':
+    optional: true
 
-  '@openclaw/fs-safe-linux-arm64-musl@0.28.2': {}
+  '@openclaw/fs-safe-linux-arm64-musl@0.28.2':
+    optional: true
 
-  '@openclaw/fs-safe-linux-x64-gnu@0.28.2': {}
+  '@openclaw/fs-safe-linux-x64-gnu@0.28.2':
+    optional: true
 
-  '@openclaw/fs-safe-linux-x64-musl@0.28.2': {}
+  '@openclaw/fs-safe-linux-x64-musl@0.28.2':
+    optional: true
 
-  '@openclaw/fs-safe-win32-arm64-msvc@0.28.2': {}
+  '@openclaw/fs-safe-win32-arm64-msvc@0.28.2':
+    optional: true
 
-  '@openclaw/fs-safe-win32-x64-msvc@0.28.2': {}
+  '@openclaw/fs-safe-win32-x64-msvc@0.28.2':
+    optional: true
 
   '@openclaw/fs-safe@0.28.2':
     optionalDependencies:
@@ -2982,25 +2998,35 @@ snapshots:
       '@openclaw/fs-safe-win32-x64-msvc': 0.28.2
       jszip: 3.10.2
 
-  '@openclaw/proc-safe-darwin-arm64@0.4.2': {}
+  '@openclaw/proc-safe-darwin-arm64@0.4.2':
+    optional: true
 
-  '@openclaw/proc-safe-darwin-x64@0.4.2': {}
+  '@openclaw/proc-safe-darwin-x64@0.4.2':
+    optional: true
 
-  '@openclaw/proc-safe-freebsd-arm64@0.4.2': {}
+  '@openclaw/proc-safe-freebsd-arm64@0.4.2':
+    optional: true
 
-  '@openclaw/proc-safe-freebsd-x64@0.4.2': {}
+  '@openclaw/proc-safe-freebsd-x64@0.4.2':
+    optional: true
 
-  '@openclaw/proc-safe-linux-arm64-gnu@0.4.2': {}
+  '@openclaw/proc-safe-linux-arm64-gnu@0.4.2':
+    optional: true
 
-  '@openclaw/proc-safe-linux-arm64-musl@0.4.2': {}
+  '@openclaw/proc-safe-linux-arm64-musl@0.4.2':
+    optional: true
 
-  '@openclaw/proc-safe-linux-x64-gnu@0.4.2': {}
+  '@openclaw/proc-safe-linux-x64-gnu@0.4.2':
+    optional: true
 
-  '@openclaw/proc-safe-linux-x64-musl@0.4.2': {}
+  '@openclaw/proc-safe-linux-x64-musl@0.4.2':
+    optional: true
 
-  '@openclaw/proc-safe-win32-arm64-msvc@0.4.2': {}
+  '@openclaw/proc-safe-win32-arm64-msvc@0.4.2':
+    optional: true
 
-  '@openclaw/proc-safe-win32-x64-msvc@0.4.2': {}
+  '@openclaw/proc-safe-win32-x64-msvc@0.4.2':
+    optional: true
 
   '@openclaw/proc-safe@0.4.2':
     optionalDependencies:
@@ -3046,29 +3072,41 @@ snapshots:
 
   '@protobufjs/utf8@1.1.2': {}
 
-  '@resvg/resvg-js-android-arm-eabi@2.6.2': {}
+  '@resvg/resvg-js-android-arm-eabi@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-android-arm64@2.6.2': {}
+  '@resvg/resvg-js-android-arm64@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-darwin-arm64@2.6.2': {}
+  '@resvg/resvg-js-darwin-arm64@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-darwin-x64@2.6.2': {}
+  '@resvg/resvg-js-darwin-x64@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-linux-arm-gnueabihf@2.6.2': {}
+  '@resvg/resvg-js-linux-arm-gnueabihf@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-linux-arm64-gnu@2.6.2': {}
+  '@resvg/resvg-js-linux-arm64-gnu@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-linux-arm64-musl@2.6.2': {}
+  '@resvg/resvg-js-linux-arm64-musl@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-linux-x64-gnu@2.6.2': {}
+  '@resvg/resvg-js-linux-x64-gnu@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-linux-x64-musl@2.6.2': {}
+  '@resvg/resvg-js-linux-x64-musl@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-win32-arm64-msvc@2.6.2': {}
+  '@resvg/resvg-js-win32-arm64-msvc@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-win32-ia32-msvc@2.6.2': {}
+  '@resvg/resvg-js-win32-ia32-msvc@2.6.2':
+    optional: true
 
-  '@resvg/resvg-js-win32-x64-msvc@2.6.2': {}
+  '@resvg/resvg-js-win32-x64-msvc@2.6.2':
+    optional: true
 
   '@resvg/resvg-js@2.6.2':
     optionalDependencies:
@@ -3150,17 +3188,23 @@ snapshots:
 
   '@tokenizer/token@0.3.0': {}
 
-  '@trycua/cua-driver-darwin-arm64@0.37.0': {}
+  '@trycua/cua-driver-darwin-arm64@0.37.0':
+    optional: true
 
-  '@trycua/cua-driver-darwin-x64@0.37.0': {}
+  '@trycua/cua-driver-darwin-x64@0.37.0':
+    optional: true
 
-  '@trycua/cua-driver-linux-arm64-gnu@0.37.0': {}
+  '@trycua/cua-driver-linux-arm64-gnu@0.37.0':
+    optional: true
 
-  '@trycua/cua-driver-linux-x64-gnu@0.37.0': {}
+  '@trycua/cua-driver-linux-x64-gnu@0.37.0':
+    optional: true
 
-  '@trycua/cua-driver-win32-arm64-msvc@0.37.0': {}
+  '@trycua/cua-driver-win32-arm64-msvc@0.37.0':
+    optional: true
 
-  '@trycua/cua-driver-win32-x64-msvc@0.37.0': {}
+  '@trycua/cua-driver-win32-x64-msvc@0.37.0':
+    optional: true
 
   '@trycua/cua-driver@0.37.0':
     dependencies:
@@ -3264,21 +3308,29 @@ snapshots:
 
   '@ubjs/core@0.31.0-3': {}
 
-  '@ubjs/node-darwin-arm64@0.31.0-3': {}
+  '@ubjs/node-darwin-arm64@0.31.0-3':
+    optional: true
 
-  '@ubjs/node-darwin-x64@0.31.0-3': {}
+  '@ubjs/node-darwin-x64@0.31.0-3':
+    optional: true
 
-  '@ubjs/node-linux-arm64-gnu@0.31.0-3': {}
+  '@ubjs/node-linux-arm64-gnu@0.31.0-3':
+    optional: true
 
-  '@ubjs/node-linux-arm64-musl@0.31.0-3': {}
+  '@ubjs/node-linux-arm64-musl@0.31.0-3':
+    optional: true
 
-  '@ubjs/node-linux-x64-gnu@0.31.0-3': {}
+  '@ubjs/node-linux-x64-gnu@0.31.0-3':
+    optional: true
 
-  '@ubjs/node-linux-x64-musl@0.31.0-3': {}
+  '@ubjs/node-linux-x64-musl@0.31.0-3':
+    optional: true
 
-  '@ubjs/node-win32-arm64-msvc@0.31.0-3': {}
+  '@ubjs/node-win32-arm64-msvc@0.31.0-3':
+    optional: true
 
-  '@ubjs/node-win32-x64-msvc@0.31.0-3': {}
+  '@ubjs/node-win32-x64-msvc@0.31.0-3':
+    optional: true
 
   '@ubjs/node@0.31.0-3':
     optionalDependencies:
@@ -3297,7 +3349,7 @@ snapshots:
 
   '@vectorize-io/hindsight-client@0.6.2': {}
 
-  '@vectorize-io/hindsight-client@1.3.0': {}
+  '@vectorize-io/hindsight-client@1.3.1': {}
 
   '@vitest/mocker@5.0.5(vite@8.3.3(@types/node@26.6.2)(esbuild@0.28.2)(jiti@2.7.0)(yaml@2.9.1))':
     dependencies:
@@ -4071,7 +4123,7 @@ snapshots:
       ws: 8.22.0
       zod: 4.6.7
 
-  openclaw@2026.12.1(@opentelemetry/api@1.10.0)(google-auth-library@10.9.1):
+  openclaw@2026.12.2(@opentelemetry/api@1.10.0)(google-auth-library@10.9.1):
     dependencies:
       '@agentclientprotocol/sdk': 2.1.0(@modelcontextprotocol/server@2.4.0)(zod@4.6.7)
       '@anthropic-ai/sdk': 0.137.0(zod@4.6.7)
@@ -4090,7 +4142,7 @@ snapshots:
       '@modelcontextprotocol/sdk': 1.32.2(zod@4.6.7)
       '@modelcontextprotocol/server': 2.4.0
       '@mozilla/readability': 0.6.0
-      '@openclaw/ai': 2026.12.1(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@opentelemetry/api@1.10.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.22.0)
+      '@openclaw/ai': 2026.12.2(@modelcontextprotocol/sdk@1.32.2(zod@4.6.7))(@opentelemetry/api@1.10.0)(google-auth-library@10.9.1)(undici@8.12.4)(ws@8.22.0)
       '@openclaw/fs-safe': 0.28.2
       '@openclaw/proc-safe': 0.4.2
       '@openclaw/proxyline': 0.4.1(undici@8.12.4)
@@ -4346,7 +4398,7 @@ snapshots:
     dependencies:
       xtend: 4.0.2
 
-  prettier@3.10.1: {}
+  prettier@3.10.2: {}
 
   pretty-ms@9.3.1:
     dependencies:
