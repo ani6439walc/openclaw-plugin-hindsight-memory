@@ -1,6 +1,6 @@
+import { scopeClient } from "./client.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HindsightClient } from "@vectorize-io/hindsight-client";
-import { scopeClient } from "./index.js";
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => {

@@ -1,3 +1,5 @@
+import { formatMemories } from "./recall.js";
+import { ClientLifecycle } from "./client.js";
 import {
   afterEach,
   beforeAll,
@@ -15,7 +17,8 @@ import type {
   DecisionOutcome,
   DecisionRuntimeV1,
 } from "openclaw/plugin-sdk/decisions";
-import plugin, { formatMemories } from "./index.js";
+import plugin from "./index.js";
+
 import {
   getOrCreateTurnContextRegistry,
   hashTurnPrompt,
@@ -93,6 +96,7 @@ describe("automatic recall service lifecycle", () => {
   };
   beforeEach(async () => {
     directory = mkdtempSync(join(tmpdir(), "hindsight-recall-cancellation-"));
+    vi.stubEnv("OPENCLAW_STATE_DIR", directory);
     hooks = new Map();
     emit.mockReset();
     summarize.mockReset();
@@ -102,7 +106,7 @@ describe("automatic recall service lifecycle", () => {
         async () =>
           new Response(
             JSON.stringify({
-              api_version: "0.10.0",
+              api_version: "1.3.1",
               features: { store_document_text: true },
             }),
             { headers: { "Content-Type": "application/json" } },
@@ -114,10 +118,9 @@ describe("automatic recall service lifecycle", () => {
       config: {},
       pluginConfig: {
         baseUrl: "http://localhost:8888",
-        bank: { id: "test-bank", dynamic: false },
+        bank: { agentMap: { main: "test-bank" } },
         retain: {
           skipSessions: ["**"],
-          queue: { path: join(directory, "queue.jsonl") },
         },
         recall: { timeoutMs: 1000 },
         logging: { level: "error" },
@@ -136,13 +139,14 @@ describe("automatic recall service lifecycle", () => {
   afterEach(async () => {
     await service.stop();
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     rmSync(directory, { recursive: true, force: true });
   });
   function run() {
     return hooks.get("before_prompt_build")!(event, ctx);
   }
-  async function enableSummary(recallPromptPreamble?: string) {
+  async function enableSummary() {
     await service.stop();
     api = {
       ...api,
@@ -151,7 +155,6 @@ describe("automatic recall service lifecycle", () => {
         recall: {
           ...api.pluginConfig?.recall,
           summary: { enabled: true, model: "p/s" },
-          ...(recallPromptPreamble ? { preamble: recallPromptPreamble } : {}),
         },
       },
     };
@@ -276,7 +279,7 @@ describe("automatic recall service lifecycle", () => {
           ...api.pluginConfig,
           bank: {
             ...api.pluginConfig?.bank,
-            ...(registrationMode ? { id: registrationMode } : {}),
+            ...(registrationMode ? { defaultId: registrationMode } : {}),
           },
           recall: { ...api.pluginConfig?.recall, turnContextMode: "auto" },
         },
@@ -313,7 +316,6 @@ describe("automatic recall service lifecycle", () => {
         const owner = registerScoped("full");
         const [active] = registry.list();
         expect(active?.id).toBe("hindsight-memory");
-        const client = (global as any).__hindsightClient;
         try {
           const scoped = registerScoped(mode);
           if (mode === "tool-discovery")
@@ -321,21 +323,22 @@ describe("automatic recall service lifecycle", () => {
           expect(registry.list()[0]).toBe(active);
           scoped.dispose();
           expect(registry.list()[0]).toBe(active);
-          expect(client.getPluginConfig().bank.id).toBe("full");
         } finally {
           owner.dispose();
         }
       },
     );
     it("preserves the service client when tool discovery loads a separate module instance", async () => {
-      const activeClient = (global as any).__hindsightClient;
       vi.resetModules();
       const scoped = registerScoped(
         "tool-discovery",
         (await import("./index.js")).default,
       );
-      expect((global as any).__hindsightClient).toBe(activeClient);
       scoped.dispose();
+      vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(
+        memory as never,
+      );
+      expect((await run())?.prependContext).toContain("A fixture observation");
     });
     it.each(["auto", "context-engine"] as const)(
       "registers and cleans up on stop, restart and disposal in %s",
@@ -790,7 +793,6 @@ describe("automatic recall service lifecycle", () => {
       );
     await configureDecision({ enabled: true }, evaluate, {
       contextTurns: 3,
-      roles: ["user", "assistant", "system", "tool"],
     });
     await runDecisionTurn("還有呢", [
       { role: "user", content: "Too old" },
@@ -856,37 +858,6 @@ describe("automatic recall service lifecycle", () => {
       ]);
       expect(evaluate.mock.calls[0]?.[0].state).toEqual({
         latestUserMessage: "京都",
-      });
-    },
-  );
-
-  it.each([
-    {
-      roles: ["user"] as const,
-      expected: [{ role: "user", text: "Earlier question" }],
-    },
-    { roles: ["system", "tool"] as const, expected: undefined },
-    { roles: [] as const, expected: undefined },
-  ])(
-    "limits Decision evidence to eligible recallRoles $roles",
-    async ({ roles, expected }) => {
-      const evaluate = vi
-        .fn<DecisionRuntimeV1["evaluate"]>()
-        .mockResolvedValue(
-          decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
-        );
-      await configureDecision({ enabled: true }, evaluate, {
-        contextTurns: 3,
-        roles: [...roles],
-      });
-      await runDecisionTurn("京都", [
-        { role: "user", content: "Earlier question" },
-        { role: "assistant", content: "Earlier reply" },
-        { role: "tool", content: "Tool output" },
-      ]);
-      expect(evaluate.mock.lastCall?.[0].state).toEqual({
-        latestUserMessage: "京都",
-        ...(expected && { recentTurns: expected }),
       });
     },
   );
@@ -1337,19 +1308,6 @@ describe("automatic recall service lifecycle", () => {
     },
   );
 
-  it("keeps a custom preamble and uses the configured timezone for a summary", async () => {
-    await enableSummary("Custom introduction.");
-    api.config.agents = { defaults: { userTimezone: "Asia/Taipei" } };
-    summarize.mockResolvedValue("Evidence [memory:fixture]");
-    const block = (await run())?.prependContext;
-    expect(block).toContain("Custom introduction.");
-    expect(block).toContain("This summary is lossy.");
-    expect(block).toContain('memory_recall({"memory_id":"ID"})');
-    expect(block).toMatch(
-      /^Current time \(UTC\+08:00\): \d{4}-\d{2}-\d{2} \d{2}:\d{2}$/m,
-    );
-  });
-
   it("reselects evidence when a retry changes the current message in the same run", async () => {
     await enableSummary();
     summarize
@@ -1560,13 +1518,8 @@ describe("automatic recall service lifecycle", () => {
     },
   );
   it("does not send if stopped while waiting for initialization", async () => {
-    const ready = deferred<void>();
-    const globalClient = (
-      globalThis as unknown as {
-        __hindsightClient: { waitForReady(): Promise<void> };
-      }
-    ).__hindsightClient;
-    vi.spyOn(globalClient, "waitForReady").mockReturnValue(ready.promise);
+    const ready = deferred<never>();
+    vi.spyOn(ClientLifecycle.prototype, "ready").mockReturnValue(ready.promise);
     const recall = vi
       .spyOn(HindsightClient.prototype, "recall")
       .mockResolvedValue(memory as never);
@@ -1576,7 +1529,7 @@ describe("automatic recall service lifecycle", () => {
       "started",
       "cancelled",
     ]);
-    ready.resolve();
+    ready.resolve(undefined as never);
     expect(await pending).toBeUndefined();
     expect(recall).not.toHaveBeenCalled();
     expect(emit).toHaveBeenCalledTimes(2);
@@ -1615,12 +1568,9 @@ describe("automatic recall service lifecycle", () => {
     expect(JSON.stringify(emit.mock.calls)).not.toContain("private query");
   });
   it("reports an unavailable client without pretending recall succeeded", async () => {
-    const globalClient = (
-      globalThis as unknown as {
-        __hindsightClient: { getClientForContext(): Promise<unknown> };
-      }
-    ).__hindsightClient;
-    vi.spyOn(globalClient, "getClientForContext").mockResolvedValue(null);
+    vi.spyOn(ClientLifecycle.prototype, "ready").mockRejectedValue(
+      new Error("unavailable"),
+    );
     expect(await run()).toBeUndefined();
     expect(emit.mock.calls.map(([event]) => event.data.state)).toEqual([
       "started",

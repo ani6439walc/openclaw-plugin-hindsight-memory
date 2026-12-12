@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   PluginConfig,
@@ -40,6 +43,7 @@ function extractFetchUrl(input: unknown): string {
 }
 
 describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
+  let stateDir: string;
   let pluginModule: typeof import("./index.js");
   let HindsightClient: typeof import("@vectorize-io/hindsight-client").HindsightClient;
   let registeredDescriptor: RegisteredDescriptor | undefined;
@@ -53,6 +57,8 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
+    stateDir = mkdtempSync(join(tmpdir(), "hindsight-authority-"));
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
     vi.resetModules();
     registeredDescriptor = undefined;
     registeredMeta = undefined;
@@ -66,7 +72,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       if (url.endsWith("/version")) {
         return new Response(
           JSON.stringify({
-            api_version: "0.10.2",
+            api_version: "1.3.1",
             features: { store_document_text: true },
           }),
           {
@@ -101,6 +107,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+    rmSync(stateDir, { recursive: true, force: true });
   });
 
   function registerPluginWithConfig(
@@ -113,7 +120,6 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
         apiKey: "secret-token",
         logging: { level: "off" },
         ...pluginConfig,
-        bank: { granularity: ["user"], ...pluginConfig.bank },
       },
       registerService(svc: unknown) {
         registeredService = svc as {
@@ -177,14 +183,13 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     vi.stubEnv("HINDSIGHT_API_URL", " ");
     const descriptor = registerPluginWithConfig({
       baseUrl: " ",
-      bank: { dynamic: false },
     });
-    const tools = descriptor.create({ assertInvocationCurrent() {} });
+    const tools = descriptor.create({
+      agentId: "main",
+      assertInvocationCurrent() {},
+    });
     expect(tools.map((t) => t.name)).toEqual(registeredMeta?.names);
     const message = /baseUrl or set HINDSIGHT_API_URL/;
-    await expect(
-      (globalThis as any).__hindsightClient.waitForReady(),
-    ).rejects.toThrow(message);
     await expect(registeredService!.start!({})).rejects.toThrow(message);
     for (const tool of tools)
       await expect(tool.execute("missing", {})).rejects.toThrow(message);
@@ -199,7 +204,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
 
   it("reads an exact cited unit in the authorized bank and rejects ambiguous inputs", async () => {
     const descriptor = registerPluginWithConfig({
-      bank: { dynamic: false, id: "readback" },
+      bank: { agentMap: { main: "readback" } },
     });
     const recall = descriptor
       .create({
@@ -415,9 +420,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
   });
 
   it("routes valid owner-private, conversation, and conversation-subagent audiences across all 4 knowledge tools", async () => {
-    const descriptor = registerPluginWithConfig({
-      bank: { granularity: ["agent", "user"] },
-    });
+    const descriptor = registerPluginWithConfig({});
 
     // 1. owner-private audience
     const ownerTools = descriptor.create({
@@ -431,7 +434,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       assertMemoryAudienceCurrent() {},
     });
 
-    const expectedOwnerEncoded = encodeURIComponent("main::agent-user%3Amain");
+    const expectedOwnerEncoded = encodeURIComponent("main");
 
     await ownerTools
       .find((t) => t.name === "memory_recall")!
@@ -462,7 +465,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       assertMemoryAudienceCurrent() {},
     });
 
-    const expectedSubagentEncoded = encodeURIComponent("main::554433");
+    const expectedSubagentEncoded = encodeURIComponent("main");
 
     await subagentTools
       .find((t) => t.name === "memory_store")!
@@ -482,7 +485,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     );
   });
 
-  it("blocks session dynamic bank routing when memoryAudience is absent, while allowing static bank, agentBankMap, and valid non-session calls", async () => {
+  it("blocks session dynamic bank routing when memoryAudience is absent, while allowing agentBankMap, and valid non-session calls", async () => {
     // 1. Dynamic session turn missing memoryAudience -> rejected with zero SDK/HTTP calls
     const dynamicDescriptor = registerPluginWithConfig({
       bank: { agentMap: { mapped_agent: "explicit-team-bank" } },
@@ -529,25 +532,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     await nonSessionTools
       .find((t) => t.name === "memory_recall")!
       .execute("non-session-1", { query: "operator notes" });
-    expect(lastFetchUrl()).toContain(
-      "/v1/default/banks/cli-operator-7/memories/recall",
-    );
-
-    // 4. Deliberate static bank policy (dynamicBankId: false) -> allowed without memoryAudience
-    const staticDescriptor = registerPluginWithConfig({
-      bank: { dynamic: false, id: "org-static" },
-    });
-    const staticTools = staticDescriptor.create({
-      agentId: "main",
-      sessionKey: "agent:main:heartbeat:check",
-      assertInvocationCurrent() {},
-    });
-    await staticTools
-      .find((t) => t.name === "memory_recall")!
-      .execute("static-1", { query: "org handbook" });
-    expect(lastFetchUrl()).toContain(
-      "/v1/default/banks/org-static/memories/recall",
-    );
+    expect(lastFetchUrl()).toContain("/v1/default/banks/main/memories/recall");
   });
 
   it.each(["invocation", "audience"] as const)(

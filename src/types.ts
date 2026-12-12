@@ -1,4 +1,8 @@
-import type { ParsedSecretRef } from "./backfill-secrets.js";
+export interface ParsedSecretRef {
+  source: "env" | "file" | "exec" | "store";
+  provider?: string;
+  id: string;
+}
 import type { MinScores } from "@vectorize-io/hindsight-client";
 import type {
   OpenClawPluginApi,
@@ -73,15 +77,11 @@ export interface DecisionConfig {
   minChars?: number;
 }
 
-type MessageRole = "user" | "assistant" | "system" | "tool";
-
 export interface PluginConfig {
   baseUrl?: string;
   apiKey?: string | ParsedSecretRef;
   bank?: {
-    dynamic?: boolean;
-    granularity?: Array<"agent" | "channel" | "user" | "provider">;
-    id?: string;
+    defaultId?: string;
     agentMap?: Record<string, string>;
   };
   recall?: {
@@ -90,34 +90,23 @@ export interface PluginConfig {
     maxTokens?: number;
     topK?: number;
     types?: Array<"world" | "experience" | "observation">;
-    preferObservations?: boolean;
     minScores?: MinScores;
-    roles?: MessageRole[];
     contextTurns?: number;
     maxQueryChars?: number;
     minTriggerChars?: number;
     timeoutMs?: number;
-    preamble?: string;
     skipSessions?: string[];
     decision?: DecisionConfig;
     summary?: { enabled?: boolean; model?: string };
   };
   retain?: {
-    roles?: MessageRole[];
-    toolCalls?: boolean;
     everyNTurns?: number;
     overlapTurns?: number;
     documentRotation?: RetainDocumentRotation;
-    tags?: string[];
-    source?: string;
-    context?: string;
     skipSessions?: string[];
-    queue?: { path?: string; maxAgeMs?: number; flushIntervalMs?: number };
   };
   logging?: {
     level?: "off" | "error" | "warning" | "info" | "debug";
-    summaryIntervalMs?: number;
-    perfTiming?: boolean;
   };
 }
 
@@ -150,33 +139,5 @@ export interface RetainRequest {
   tags?: string[];
   /** Stable identity reused when an asynchronous retain is retried. */
   operationId?: string;
-  /**
-   * `'append'` concatenates this content to the existing document text
-   * (Hindsight ≥ 0.5 only — older versions silently ignore the field and
-   * overwrite). The plugin only sets this when capability detection at
-   * service.start() confirmed support; otherwise it falls back to a
-   * per-turn document id and leaves this unset.
-   */
   updateMode?: "replace" | "append";
-}
-
-/**
- * Stats returned by `GET /v1/default/banks/{bank_id}/stats`. The generated
- * high-level client does not expose this endpoint yet; backfill calls it
- * directly via `fetch`.
- */
-export interface BankStats {
-  bank_id: string;
-  total_nodes: number;
-  total_links: number;
-  total_documents: number;
-  pending_operations: number;
-  failed_operations: number;
-  pending_consolidation: number;
-  last_consolidated_at: string | null;
-  total_observations: number;
-  nodes_by_fact_type?: Record<string, number>;
-  links_by_link_type?: Record<string, number>;
-  links_by_fact_type?: Record<string, number>;
-  links_breakdown?: Record<string, unknown>;
 }

@@ -1,15 +1,14 @@
-import { describe, expect, it } from "vitest";
+import { prepareRetentionTranscript } from "./retain.js";
 import {
   composeRecallQuery,
   extractRecallQuery,
-  extractInlineRetainTags,
-  prepareRetentionTranscript,
   stripMemoryTags,
   filterInternalAndOperationalTurns,
   isInternalOrOperationalTurnMessage,
   isUserTurnInitiator,
   sliceLastTurnsByUserBoundary,
-} from "./index.js";
+} from "./sanitize.js";
+import { describe, expect, it } from "vitest";
 
 const injectedContext = [
   "<hindsight_memory_plugin>Old recalled preference</hindsight_memory_plugin>",
@@ -90,60 +89,41 @@ describe("plugin context sanitization", () => {
     ).toBe("Find the database decision");
   });
 
-  it.each([true, false])(
-    "cleans retained user and assistant text with retainToolCalls=%s",
-    (retainToolCalls) => {
-      const messages = [
-        { role: "user", content: `${injectedContext}\nWe chose SQLite.` },
-        {
-          role: "assistant",
-          content: [
-            {
-              type: "text",
-              text: `${injectedContext}\nI recorded that decision.`,
-            },
-          ],
-        },
-      ];
-      const original = structuredClone(messages);
-      const result = prepareRetentionTranscript(messages, {
-        retain: {
-          everyNTurns: 1,
-          toolCalls: retainToolCalls,
-          roles: ["user", "assistant"],
-        },
-      });
+  it("cleans retained user and assistant text", () => {
+    const messages = [
+      { role: "user", content: `${injectedContext}\nWe chose SQLite.` },
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "text",
+            text: `${injectedContext}\nI recorded that decision.`,
+          },
+        ],
+      },
+    ];
+    const original = structuredClone(messages);
+    const result = prepareRetentionTranscript(messages);
 
-      expect(result).not.toBeNull();
-      expect(JSON.parse(result!.transcript)).toEqual([
-        {
-          role: "user",
-          content: retainToolCalls
-            ? [{ type: "text", text: "We chose SQLite." }]
-            : "We chose SQLite.",
-        },
-        {
-          role: "assistant",
-          content: retainToolCalls
-            ? [{ type: "text", text: "I recorded that decision." }]
-            : "I recorded that decision.",
-        },
-      ]);
-      expect(messages).toEqual(original);
-    },
-  );
+    expect(result).not.toBeNull();
+    expect(JSON.parse(result!.transcript)).toEqual([
+      {
+        role: "user",
+        content: [{ type: "text", text: "We chose SQLite." }],
+      },
+      {
+        role: "assistant",
+        content: [{ type: "text", text: "I recorded that decision." }],
+      },
+    ]);
+    expect(messages).toEqual(original);
+  });
 
-  it.each([true, false])(
-    "does not retain injection-only messages with retainToolCalls=%s",
-    (retainToolCalls) => {
-      expect(
-        prepareRetentionTranscript(
-          [{ role: "user", content: injectedContext }],
-          { retain: { everyNTurns: 1, toolCalls: retainToolCalls } },
-        ),
-      ).toBeNull();
-    },
-  );
+  it("does not retain injection-only messages", () => {
+    expect(
+      prepareRetentionTranscript([{ role: "user", content: injectedContext }]),
+    ).toBeNull();
+  });
 
   it.each([
     "skill_harness_plugin",
@@ -172,9 +152,7 @@ describe("plugin context sanitization", () => {
         },
       ];
       const original = structuredClone(messages);
-      const result = prepareRetentionTranscript(messages, {
-        retain: { toolCalls: true },
-      });
+      const result = prepareRetentionTranscript(messages);
 
       expect(JSON.parse(result!.transcript)[1].content).toEqual([
         { type: "text", text: "Before" },
@@ -196,10 +174,12 @@ describe("Context Engine turn boundaries", () => {
     '<openclaw_turn_context version="1">\n' +
     injectedContext +
     "\n</openclaw_turn_context>";
-  it("excludes retain tags from injected evidence", () => {
+  it("strips injected context and preserves ordinary tag-like user text", () => {
     const text =
       '<openclaw_turn_context version="1"><retain_tags>hidden</retain_tags></openclaw_turn_context> question <retain_tags>real</retain_tags>';
-    expect(extractInlineRetainTags(text)).toEqual(["real"]);
+    expect(extractRecallQuery(text, undefined)).toBe(
+      "question <retain_tags>real</retain_tags>",
+    );
   });
   describe.each(["", "[Sat 2026-12-05 14:00 GMT+8] "])(
     "timestamp prefix %j",
@@ -229,10 +209,9 @@ describe("Context Engine turn boundaries", () => {
         const mixed = { role: "user", content: text + "\nWhat about it?" };
         expect(isUserTurnInitiator(mixed)).toBe(true);
         expect(isInternalOrOperationalTurnMessage(mixed)).toBe(false);
-        expect(
-          prepareRetentionTranscript([mixed], { retain: { toolCalls: false } })
-            ?.transcript,
-        ).toContain("What about it?");
+        expect(prepareRetentionTranscript([mixed])?.transcript).toContain(
+          "What about it?",
+        );
         expect(
           isUserTurnInitiator({
             ...carrier,
@@ -250,23 +229,18 @@ describe("Context Engine turn boundaries", () => {
           const withCarriers = messages.flatMap((msg) =>
             msg.role === "user" ? [carrier, msg] : [msg, carrier],
           );
-          const config = { retain: { everyNTurns: n, toolCalls: false } };
           const expected = prepareRetentionTranscript(
             sliceLastTurnsByUserBoundary(messages, n),
-            config,
             n > 1,
           );
           const actual = prepareRetentionTranscript(
             sliceLastTurnsByUserBoundary(withCarriers, n),
-            config,
             n > 1,
           );
           expect(actual).toEqual(expected);
           expect(actual?.messageCount).toBe(2 * n);
           expect(actual?.transcript).not.toContain("openclaw_turn_context");
-          expect(
-            prepareRetentionTranscript([carrier], config, n > 1),
-          ).toBeNull();
+          expect(prepareRetentionTranscript([carrier], n > 1)).toBeNull();
         },
       );
     },

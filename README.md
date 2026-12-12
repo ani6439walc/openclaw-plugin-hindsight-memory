@@ -7,8 +7,7 @@ Biomimetic long-term memory for [OpenClaw](https://openclaw.ai) using [Hindsight
 This repository contains only the OpenClaw integration from Vectorize's Hindsight
 monorepo, with automatic recall progress events for
 [discord-activity](https://github.com/ani6439walc/openclaw-plugin-discord-activity).
-This fork connects to a separately operated Hindsight HTTP server, either self-hosted or managed. The engine and SDK dependencies remain upstream packages. See
-[UPSTREAM.md](UPSTREAM.md) for the exact source revision and update procedure.
+This fork connects to a separately operated Hindsight HTTP server (1.3.0 or later, with document text storage enabled) using the upstream TypeScript client.
 Original code is copyright Vectorize AI, Inc., licensed under [MIT](LICENSE).
 
 The package name is `hindsight-memory`; the OpenClaw plugin ID is
@@ -29,27 +28,10 @@ pnpm install --frozen-lockfile
 pnpm typecheck
 pnpm test
 pnpm build
-npm pack --pack-destination /tmp
+pnpm test:plugin-loader
 ```
 
-Installing or replacing the plugin is a separate operator action. Save your
-OpenClaw configuration first, then install the archive produced above (adjust the
-version after updates):
-
-```bash
-openclaw plugins install npm-pack:/tmp/hindsight-memory-2026.12.7.tgz --force
-
-# Use your server's base URL, or set HINDSIGHT_API_URL in the Gateway environment.
-openclaw config set plugins.entries.hindsight-memory.config.baseUrl https://hindsight.example.com
-
-openclaw plugins inspect hindsight-memory --runtime --json
-```
-
-`--force` replaces an existing installation of the same plugin. Verify
-`plugins.entries.hindsight-memory.config` and the hook permissions below before
-using the plugin. The `npm-pack:` install path exercises OpenClaw's managed
-runtime dependency installation, as recommended by the
-[official plugin guide](https://docs.openclaw.ai/plugins/building-plugins).
+Point OpenClaw at the built checkout using its plugin load path. Configure the remote endpoint and the hook permissions below, then inspect the loaded plugin with `openclaw plugins inspect hindsight-memory --runtime --json`.
 
 For an existing checkout, `pnpm build` only rebuilds `dist/`. After deliberately
 installing/replacing the package or updating the loaded checkout, reload its code
@@ -65,9 +47,7 @@ count. Events do not include the query or recalled memory content; a reporting
 failure must not prevent recall.
 
 The plugin ID is `hindsight-memory`; migrate the previous entry, allow/deny references,
-and memory slot from `hindsight` when upgrading. The npm package and CLI
-commands keep their existing names, and recall progress emits to the `plugin:hindsight-memory`
-event stream.
+and memory slot from `hindsight` when upgrading. The package name is unchanged.
 
 ### Recall progress event contract
 
@@ -139,105 +119,52 @@ openclaw config validate
 When upgrading from a plugin-managed server, migrate any memory banks you need to the
 remote deployment and remove the old server and model settings from the plugin entry
 before validation. Move existing remote connection and routing settings into the new configuration shape.
-To use a legacy static `HINDSIGHT_BANK_ID`, set `bank.dynamic` to `false` and put the existing name in `bank.id`.
-
-## Features
-
-- **Auto-capture** and **auto-recall** of memories each turn, injected into model context so recalled memories stay out of the visible chat transcript
-- **Memory isolation** — configurable per agent, channel, user, or provider via `bank.granularity`
-- **Historical backfill CLI** — import prior OpenClaw session history into Hindsight using the active plugin bank-routing config by default
-- **Retention controls** — choose which message roles to retain, toggle auto-retain on/off, and stamp retained documents with consistent tags/source metadata
 
 ## Configuration
 
-The six top-level fields under `plugins.entries.hindsight-memory.config` are `baseUrl`, `apiKey`, `bank`, `recall`, `retain`, and `logging`. Dots in the table denote nested JSON objects. The manifest, Gateway plugin, and backfill reject unknown fields.
-
-Pre-create each target bank on the Hindsight server. Manage its missions, observation and extraction settings, consolidation policy, dispositions, and entity labels there. For a single shared bank, configure the plugin as follows:
+The plugin accepts six root fields: `baseUrl`, `apiKey`, `bank`, `recall`, `retain` and `logging`. Operators provision the target banks and configure their policies on the server. Explicit agent mappings use trimmed, case-sensitive keys and values. Without a mapping, the plugin uses the percent-encoded host agent ID (from the hook context or session key). Only a hook without an agent identity uses `bank.defaultId`, which defaults to `openclaw`.
 
 ```json
 {
   "baseUrl": "https://hindsight.example.com",
-  "apiKey": {
-    "source": "env",
-    "provider": "default",
-    "id": "HINDSIGHT_API_TOKEN"
-  },
-  "bank": { "dynamic": false, "id": "shared" },
-  "recall": { "budget": "mid" },
-  "retain": { "toolCalls": true },
+  "bank": { "agentMap": { "main": "personal", "research": "team" } },
+  "recall": { "budget": "mid", "skipSessions": ["agent:*:cron:**"] },
+  "retain": { "documentRotation": "weekly" },
   "logging": { "level": "info" }
 }
 ```
 
-When upgrading, replace the entire old config with the nested shape before loading this version. For static or agent-mapped routing, use the full name of each existing bank, including its former prefix. For dynamic per-user or per-channel routing, migrate the corresponding banks on the server before switching to the unprefixed IDs. An agent map routes every session of a mapped agent to the same bank. Automatic recall now always adds context to the user turn. Retention always emits JSON and preserves display-name prefixes in message text.
+### Upgrading existing configurations
 
-| Option                         | Default                                                              | Description                                                                                                                                                                                                                                                                                                       |
-| ------------------------------ | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bank.dynamic`                 | `true`                                                               | Enable per-context memory banks                                                                                                                                                                                                                                                                                   |
-| `bank.id`                      | `"openclaw"`                                                         | Static bank ID used when `bank.dynamic` is `false`.                                                                                                                                                                                                                                                               |
-| `bank.agentMap`                | `{}`                                                                 | Explicit `agentId` → `bankId` routing, checked before static/dynamic derivation. Lets a group of agents share one named bank while others keep derived banks (e.g. `{"inbound": "ps-technology", "limpieza": "ps-limpieza"}`).                                                                                    |
-| `retain.tags`                  | `[]`                                                                 | Tags applied to every retained document, useful for cross-agent/source labeling (e.g. `source_system:openclaw`, `agent:agentname`). Auto-retain also merges inline per-message tags from `<retain_tags>...</retain_tags>` or `<hindsight_retain_tags>...</hindsight_retain_tags>` blocks in user messages.        |
-| `retain.source`                | `"openclaw"`                                                         | `source` value written into retained document metadata                                                                                                                                                                                                                                                            |
-| `retain.context`               | built-in OpenClaw guidance                                           | Interpretation guidance sent through the Hindsight retain API `context` field. The default tells the extraction LLM that sender/channel/provider metadata, bank IDs, session keys, source systems, and tags are operational routing metadata, not human names, project names, or organizations.                   |
-| `bank.granularity`             | `["agent", "channel", "user"]`                                       | Fields used to derive bank ID. Options: `agent`, `channel`, `user`, `provider`                                                                                                                                                                                                                                    |
-| `recall.skipSessions`          | `[]`                                                                 | Session-key globs that skip automatic recall. `["**"]` disables it globally; explicit tools are unaffected.                                                                                                                                                                                                       |
-| `retain.skipSessions`          | `[]`                                                                 | Session-key globs that skip automatic retention, including session-end tail retention. `["**"]` disables it globally; explicit tools are unaffected.                                                                                                                                                              |
-| `retain.roles`                 | `["user", "assistant"]`                                              | Which message roles to retain. Options: `user`, `assistant`, `system`, `tool`                                                                                                                                                                                                                                     |
-| `retain.toolCalls`             | `true`                                                               | Each message's content is an Anthropic-shaped block array (`text` / `tool_use` / `tool_result`). Tool results are truncated at 2000 chars. Hindsight's own MCP tools (recall/retain/search/…) are filtered to prevent feedback loops. Set `false` to retain text-only content.                                    |
-| `retain.everyNTurns`           | `1`                                                                  | Retain every Nth turn. `1` = every turn (default). Values > 1 enable chunked retention with a sliding window.                                                                                                                                                                                                     |
-| `retain.overlapTurns`          | `0`                                                                  | Extra prior turns included when chunked retention fires. Window = `retain.everyNTurns + retain.overlapTurns`. Only applies when `retain.everyNTurns > 1`.                                                                                                                                                         |
-| `retain.documentRotation`      | `"none"`                                                             | Rotate append-mode session documents by `"weekly"` ISO week or `"monthly"` calendar month. Rollover follows `agents.defaults.userTimezone`, falling back to the host timezone.                                                                                                                                    |
-| `recall.budget`                | `"mid"`                                                              | Recall effort: `low`, `mid`, or `high`. Higher budgets use more retrieval strategies.                                                                                                                                                                                                                             |
-| `recall.maxTokens`             | `1024`                                                               | Max tokens for recall response. Controls how much memory context is injected per turn.                                                                                                                                                                                                                            |
-| `recall.timeoutMs`             | `10000`                                                              | Deadline for the auto-recall request, in ms. The minimum is `1000`. At the deadline the HTTP request itself is aborted, not just abandoned, so a slow recall stops consuming a connection.                                                                                                                        |
-| `recall.types`                 | `["observation"]`                                                    | Memory types to recall. Options: `world`, `experience`, `observation`. Defaults to observations — the consolidated, deduplicated view — to avoid surfacing the same answer multiple times when many raw memories say the same thing.                                                                              |
-| `recall.preferObservations`    | `false`                                                              | When `true`, recall drops raw facts already consolidated into an observation while keeping unconsolidated ones. Pair with a `recall.types` that includes raw types (e.g. `["observation", "world", "experience"]`) to surface just-retained facts before consolidation, without duplicating consolidated content. |
-| `recall.minScores`             | `{}`                                                                 | Optional score floors for auto-recall, keyed by stage (for example `{"reranker": 0.3}`). Missing fields impose no floor; memories with missing or `null` scores pass. Reranker scores are query-local, so use this as a garbage gate rather than a calibrated relevance dial.                                     |
-| `recall.roles`                 | `["user", "assistant"]`                                              | Roles included when building prior context for recall query composition. Options: `user`, `assistant`, `system`, `tool`.                                                                                                                                                                                          |
-| `recall.summary.enabled`       | `false`                                                              | Use a tool-free model completion to summarize automatic recall before injection.                                                                                                                                                                                                                                  |
-| `recall.summary.model`         | —                                                                    | Optional summary model reference, resolved before the current run model and the agent's effective primary.                                                                                                                                                                                                        |
-| `recall.topK`                  | —                                                                    | Max number of memories to inject per turn. Applied after API response as a hard cap.                                                                                                                                                                                                                              |
-| `recall.contextTurns`          | `1`                                                                  | Number of user turns to include when composing recall query context. `1` keeps latest-message-only behavior.                                                                                                                                                                                                      |
-| `recall.minTriggerChars`       | `5`                                                                  | Minimum cleaned current query length for automatic recall, before conversation context is added. Positive integer, counted in JavaScript UTF-16 code units (most Chinese characters count as one). Set to `1` to allow single-character requests; empty and operational inputs remain excluded.                   |
-| `recall.decision`              | —                                                                    | Optional [Decision gate](#gate-automatic-recall-with-a-decision-model) for automatic recall.                                                                                                                                                                                                                      |
-| `recall.maxQueryChars`         | `800`                                                                | Maximum character length for the composed recall query before calling recall.                                                                                                                                                                                                                                     |
-| `recall.preamble`              | built-in string                                                      | Optional introduction for raw memories and summaries. A successful summary also includes the citation lookup hint.                                                                                                                                                                                                |
-| `recall.turnContextMode`       | `"hook"`                                                             | For user-position recall, `hook` uses the prompt hook, `context-engine` delegates to the v1 Context Engine, and `auto` uses the hook when the engine has no attempt recorded for this turn.                                                                                                                       |
-| `baseUrl`                      | —                                                                    | Required remote server URL; defaults to `HINDSIGHT_API_URL`                                                                                                                                                                                                                                                       |
-| `apiKey`                       | —                                                                    | Auth token for external API. Falls back to `HINDSIGHT_API_TOKEN`. **Sensitive** — set via `openclaw config set ... --ref-source env --ref-id HINDSIGHT_API_TOKEN`.                                                                                                                                                |
-| `logging.perfTiming`           | `false`                                                              | Emit one info-level perf line per `before_prompt_build` (recall path) and `agent_end` (retain path) so you can spot whether latency is in the plugin or upstream. Off by default. Format: `perf: <hook> hook_total=Xms <hook-specific fields>`. Safe in production — uses the existing logger.                    |
-| `retain.queue.path`            | State directory, under `plugins/hindsight-memory/retain-queue.jsonl` | Base path for the durable queue.                                                                                                                                                                                                                                                                                  |
-| `retain.queue.maxAgeMs`        | `-1`                                                                 | Expire queued items older than this many milliseconds. A negative value keeps them indefinitely.                                                                                                                                                                                                                  |
-| `retain.queue.flushIntervalMs` | `60000`                                                              | Interval between periodic delivery attempts in milliseconds.                                                                                                                                                                                                                                                      |
-| `logging.level`                | `"info"`                                                             | Choose `off`, `error`, `warning`, `info`, or `debug`.                                                                                                                                                                                                                                                             |
-| `logging.summaryIntervalMs`    | `300000`                                                             | Batch retain and recall logs over this interval. Zero logs each event.                                                                                                                                                                                                                                            |
+The schema rejects unknown properties at the root and in each section. Remove `bank.granularity`, `bank.dynamic` and `bank.id` before loading this version. Map each agent that should continue using an existing bank to its exact server-side bank ID. A shared bank needs an explicit mapping for each participating agent. Review access before consolidating old user- or channel-specific banks.
 
-### Per-agent bank mapping
+Remove `recall.preferObservations`, `recall.preamble`, `recall.roles`, `retain.toolCalls`, `retain.roles`, `retain.tags`, `retain.source`, `retain.context`, `retain.queue`, `logging.summaryIntervalMs` and `logging.perfTiming`. The offline historical backfill CLI and npm tarball scripts have been removed. Drain a legacy JSONL queue or a custom queue directory before switching. Existing per-item outbox files in the default directory remain deliverable.
 
-`bank.dynamic` is all-or-nothing: either every agent shares one bank, or every agent gets its own derived one. `bank.agentMap` adds the middle ground — name the bank for specific agents and leave the rest alone:
-
-```json
-{
-  "bank": {
-    "dynamic": true,
-    "granularity": ["agent", "channel", "user"],
-    "agentMap": {
-      "inbound": "ps-technology",
-      "outbound": "ps-technology",
-      "limpieza": "ps-limpieza"
-    }
-  }
-}
-```
-
-`inbound` and `outbound` share `ps-technology`, `limpieza` gets `ps-limpieza`, and every other agent keeps the per-agent/channel/user bank it had before. The map is consulted first, so it also overrides a static `bank.id` — one gateway can pin most traffic to a shared bank while carving out named banks for a few agents.
-
-Details worth knowing:
-
-- **Retain, recall and the knowledge tools all follow the map** — they resolve the bank through the same path.
-- **Agent ids match exactly** — the lookup is case-sensitive and not fuzzy, so `Inbound` is not `inbound`. Keys are trimmed, values too.
-- **Mapped agents are exempt from the sender/surface skips.** A session whose sender cannot be resolved, or whose dispatch surface differs from the session's provider, is normally skipped rather than routed into a bank keyed by the wrong thing. A mapped agent's bank depends on neither, so those sessions are retained as intended. Cron, heartbeat and subagent sessions are eligible unless excluded by their session globs; `temp:` sessions and internal coordination messages remain excluded.
-- **Bank names must be strings.** Validation rejects other types. Blank names are logged and ignored.
+| Option                    | Default           | Description                                                                                                                                                                                                                                                                                     |
+| ------------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bank.agentMap`           | {}                | Host agent ID to pre-created bank ID.                                                                                                                                                                                                                                                           |
+| `bank.defaultId`          | "openclaw"        | Hook fallback when the agent ID is unavailable.                                                                                                                                                                                                                                                 |
+| `recall.skipSessions`     | `[]`              | Session-key globs that skip automatic recall. `["**"]` disables it globally; explicit tools are unaffected.                                                                                                                                                                                     |
+| `retain.skipSessions`     | `[]`              | Session-key globs that skip automatic retention, including session-end tail retention. `["**"]` disables it globally; explicit tools are unaffected.                                                                                                                                            |
+| `retain.everyNTurns`      | `1`               | Retain every Nth turn. `1` = every turn (default). Values > 1 enable chunked retention with a sliding window.                                                                                                                                                                                   |
+| `retain.overlapTurns`     | `0`               | Extra prior turns included when chunked retention fires. Window = `retain.everyNTurns + retain.overlapTurns`. Only applies when `retain.everyNTurns > 1`.                                                                                                                                       |
+| `retain.documentRotation` | `"none"`          | Rotate append-mode session documents by `"weekly"` ISO week or `"monthly"` calendar month. Rollover follows `agents.defaults.userTimezone`, falling back to the host timezone.                                                                                                                  |
+| `recall.budget`           | `"mid"`           | Recall effort: `low`, `mid`, or `high`. Higher budgets use more retrieval strategies.                                                                                                                                                                                                           |
+| `recall.maxTokens`        | `1024`            | Max tokens for recall response. Controls how much memory context is injected per turn.                                                                                                                                                                                                          |
+| `recall.timeoutMs`        | `10000`           | Deadline for the auto-recall request, in ms. The minimum is `1000`. At the deadline the HTTP request itself is aborted, not just abandoned, so a slow recall stops consuming a connection.                                                                                                      |
+| `recall.types`            | `["observation"]` | Memory types to recall. Options: `world`, `experience`, `observation`. Defaults to observations — the consolidated, deduplicated view — to avoid surfacing the same answer multiple times when many raw memories say the same thing.                                                            |
+| `recall.minScores`        | `{}`              | Optional score floors for auto-recall, keyed by stage (for example `{"reranker": 0.3}`). Missing fields impose no floor; memories with missing or `null` scores pass. Reranker scores are query-local, so use this as a garbage gate rather than a calibrated relevance dial.                   |
+| `recall.summary.enabled`  | `false`           | Use a tool-free model completion to summarize automatic recall before injection.                                                                                                                                                                                                                |
+| `recall.summary.model`    | —                 | Optional summary model reference, resolved before the current run model and the agent's effective primary.                                                                                                                                                                                      |
+| `recall.topK`             | —                 | Max number of memories to inject per turn. Applied after API response as a hard cap.                                                                                                                                                                                                            |
+| `recall.contextTurns`     | `1`               | Number of user turns to include when composing recall query context. `1` keeps latest-message-only behavior.                                                                                                                                                                                    |
+| `recall.minTriggerChars`  | `5`               | Minimum cleaned current query length for automatic recall, before conversation context is added. Positive integer, counted in JavaScript UTF-16 code units (most Chinese characters count as one). Set to `1` to allow single-character requests; empty and operational inputs remain excluded. |
+| `recall.decision`         | —                 | Optional [Decision gate](#gate-automatic-recall-with-a-decision-model) for automatic recall.                                                                                                                                                                                                    |
+| `recall.maxQueryChars`    | `800`             | Maximum character length for the composed recall query before calling recall.                                                                                                                                                                                                                   |
+| `recall.turnContextMode`  | `"hook"`          | For user-position recall, `hook` uses the prompt hook, `context-engine` delegates to the v1 Context Engine, and `auto` uses the hook when the engine has no attempt recorded for this turn.                                                                                                     |
+| `baseUrl`                 | —                 | Required remote server URL; defaults to `HINDSIGHT_API_URL`                                                                                                                                                                                                                                     |
+| `apiKey`                  | —                 | Auth token for external API. Falls back to `HINDSIGHT_API_TOKEN`. **Sensitive** — set via `openclaw config set ... --ref-source env --ref-id HINDSIGHT_API_TOKEN`.                                                                                                                              |
+| `logging.level`           | `"info"`          | Choose `off`, `error`, `warning`, `info`, or `debug`.                                                                                                                                                                                                                                           |
 
 ### Gate automatic recall with a Decision model
 
@@ -266,12 +193,7 @@ TypeSafe provider configured, you can use this configuration fragment.
 | `recall.decision.timeoutMs` | `1500`  | Decision budget in milliseconds, capped by the remaining prompt hook budget. Accepts an integer from `100` to `30000`.                      |
 | `recall.decision.minChars`  | `2`     | Skip shorter cleaned requests before calling Decision, even when prior context is present. Accepts a positive integer in UTF-16 code units. |
 
-Decision reuses the plugin's outer `recall.contextTurns` and `recall.roles`
-settings. The default `recall.contextTurns: 1` sends only the current request.
-Set `recall.contextTurns: 3`, for example, to include messages from up to three
-preceding user turns. Decision uses only the `user` and `assistant` roles
-selected by `recall.roles`, which defaults to both. It filters internal and
-operational turns, tool blocks, and injected memory context.
+Decision uses the current request and the user and assistant messages selected by `recall.contextTurns`. One turn sends only the current request. Larger values include preceding turns after filtering internal and operational content.
 
 The provider receives up to 4,000 UTF-16 code units in `latestUserMessage` and
 up to 1,000 per message in `recentTurns`, with a 6,000-code-unit total for
@@ -326,7 +248,7 @@ This adds one model completion for a non-empty recall on an uncached turn. It sh
 
 The plugin always registers explicit knowledge & memory tools with OpenClaw's V2 tool context (`contextVersion: 2`: `memory_recall`, `memory_reflect`, `memory_store`, `knowledge_page`). The automatic-memory exclusion lists does not restrict these tools or change their bank routing. Use `knowledge_page` to manage consolidated knowledge pages/mental models (`action: "list" | "get" | "create" | "update" | "delete"`). Use `memory_recall` for ordinary memory lookup. Use `memory_reflect` only for deliberate synthesis, retrospectives, or long-term preference/pattern questions; it retrieves memories and then calls the configured Reflect LLM to generate an answer. Use `memory_store` to upload documents or raw knowledge directly into the memory bank.
 
-Every knowledge-tool execution enforces live host authority (`assertInvocationCurrent()` and `assertMemoryAudienceCurrent?.()`) before dispatching Hindsight SDK/HTTP operations, and before returning any retrieved memory payload — so cancelled or superseded runs cannot release stale memory data. On session turns (`sessionKey` present), dynamic bank derivation requires a host-prepared `memoryAudience` (`owner-private` or `conversation`, including conversation-spawned subagents carrying their parent conversation audience) and runs the shared trusted identity-resolution path (`resolveAndCacheIdentity`); authority is never inferred from `sessionKey` patterns alone. When `memoryAudience` is absent on a session turn, only deliberate shared-bank policies (`bank.dynamic: false` or an explicit `bank.agentMap` entry) are permitted. Admitted non-session invocations (without `sessionKey`) route strictly from explicit host context fields while still enforcing user-scoped sender guards rather than falling back to `openclaw` or `anonymous`.
+The V2 invocation and memory-audience guards run before every transport attempt, including retries, and before releasing results. A supplied audience must have a compatible agent identity. A conversation audience also needs a session ID and key. An unmapped session requires a host-prepared audience; an unmapped non-session invocation requires an explicit host agent ID.
 
 `memory_reflect` uses conservative defaults: `budget: "low"`, `max_tokens: 1024`, and `fact_types: ["world", "experience", "observation"]`. Production deployments should also set a finite bank-level `reflect_source_facts_max_tokens` value, such as `4096` or `8192`, rather than leaving reflection source facts unlimited.
 
@@ -382,17 +304,11 @@ Merge migrated patterns with any patterns already in the corresponding list. Exi
 
 ### Durable conversation retention
 
-Auto-retain saves each eligible transcript before any API initialization or network request. Agent-scoped plugin instances enqueue only; the Gateway service delivers queued items on its existing timer (60 seconds by default, configurable with `retain.queue.flushIntervalMs`). A running service can also drain immediately after a turn.
-
-`retain.queue.path` remains the queue base path, defaulting to `~/.openclaw/plugins/hindsight-memory/retain-queue.jsonl`. New items are JSON files with POSIX permissions `0600` in the adjacent `<retain.queue.path>.d` directory. On Windows, access is governed by directory ACLs; file contents are synced, while directory fsync is unavailable. Existing JSONL entries are migrated, and the original file is preserved as `.migrated` for recovery. Stop older plugin versions before upgrading so they cannot continue writing the legacy JSONL.
-
-Each worker cycle sorts a filename snapshot and asynchronously reads only the candidates needed for up to 50 deliverable items; expired or corrupt candidates are skipped. Corrupt files are preserved with a `.corrupt` suffix and excluded from future scans. Older hash-only outbox filenames are normalized once, asynchronously, before batching to preserve FIFO order. The worker removes an item only after the API accepts it. Initialization failures, request failures, and service retirement leave it available for the next retry or restart. The same operation ID is retained across attempts; servers supporting operation IDs can deduplicate a lost acknowledgement. Older servers cannot guarantee duplicate-free replay. Delivery means the asynchronous retain request was accepted, not that fact extraction has completed.
-
-If server capability detection is unavailable, items stay queued until it succeeds. If disk persistence fails, the plugin reports an error and lets the agent reply continue. `retain.queue.maxAgeMs` still controls optional expiration; the default keeps items indefinitely. Only one Gateway process should drain a queue directory.
+Auto-retain persists each eligible transcript as a private per-item file under `$OPENCLAW_STATE_DIR/plugins/hindsight-memory/retain-queue.jsonl.d` (normally under `~/.openclaw`). Gateway startup scans for pending files. The Gateway watches the outbox directory for newly published files, including files written by other processes. A service-owned turn can drain immediately. A one-shot 60-second retry runs only while items remain. Each batch reads up to 50 deliverable items, quarantines malformed files, and removes acknowledged items. Pending files have no expiry. Each operation ID survives a lost acknowledgement or restart.
 
 ## Retention details
 
-When Hindsight supports `update_mode: 'append'`, `retain.documentRotation` controls how automatic retains share a document for each OpenClaw `sessionKey`.
+`retain.documentRotation` controls how automatic retains share a document for each OpenClaw `sessionKey`.
 
 - `"none"` is the backward-compatible default. Each session appends to one document, `openclaw:<sessionKey>`.
 - `"weekly"` appends to `openclaw:<sessionKey>:YYYY-Www` (for example, `:2026-W49`). The document rolls over at Monday midnight. `YYYY` is the ISO 8601 week-year, which can differ from the calendar year near New Year's Day.
@@ -400,13 +316,13 @@ When Hindsight supports `update_mode: 'append'`, `retain.documentRotation` contr
 
 Rotation uses the time of the retain in `agents.defaults.userTimezone`. If the setting is absent or invalid, it uses the host timezone. Retains within the same period append to the same document, so long-lived sessions accumulate a separate document per period.
 
-Legacy APIs without append support use per-retain IDs such as `...:turn:<boot>:000001` or `...:window:<boot>:000002` for chunked retention. The per-process `<boot>` token prevents a restart from reusing IDs and overwriting previous retains.
+The service checks health and the minimum server version before delivery. An unavailable server leaves the same document ID and operation ID on disk.
 
-Retained documents include metadata such as `session_key`, `agent_id`, `provider`, `channel_id`, `thread_id`, `sender_id`, `turn_index`, and `retention_scope`. Each message in the retained JSON also carries a structured `timestamp` field (ISO 8601) lifted from OpenClaw's per-message time, so facts are not polluted by inline weekday/date prefixes.
+Retained documents include metadata such as `session_key`, `agent_id`, `provider`, `channel_id`, `thread_id`, `sender_id`, `turn_index` and `retention_scope`. Each message in the retained JSON also carries a structured `timestamp` field (ISO 8601) lifted from OpenClaw's per-message time, so facts are not polluted by inline weekday/date prefixes.
 
-Each retained user message preserves the `sender` object from its own leading OpenClaw `Conversation info` envelope, restricted to supplied string `id`, `name`, and `username` fields. Both fenced and unfenced JSON envelope bodies are supported. This keeps model role separate from the person speaking: two messages can both have `role: "user"` and different senders. Each JSON message stores `sender` beside `role` and `content`. Missing attribution remains absent, including in old backfill sources. The plugin does not infer names from message text, copy a turn's sender to other messages, or attach human senders to assistant and synthetic tool-result messages. Other envelope fields, such as chat/message IDs, reply targets and recent-chat history, are stripped. Backfill uses the same extraction when the source text contains the envelope; existing stored memories are not rewritten automatically.
+Each retained user message preserves the `sender` object from its own leading OpenClaw `Conversation info` envelope, restricted to supplied string `id`, `name`, and `username` fields. Both fenced and unfenced JSON envelope bodies are supported. This keeps model role separate from the person speaking: two messages can both have `role: "user"` and different senders. Each JSON message stores `sender` beside `role` and `content`. Missing attribution remains absent, when the host supplies none. The plugin does not infer names from message text, copy a turn's sender to other messages, or attach human senders to assistant and synthetic tool-result messages. Other envelope fields, such as chat/message IDs, reply targets and recent-chat history, are stripped.
 
-`retain.context` is sent separately from the transcript content and gives Hindsight's extraction LLM interpretation guidance for the retained document. The default distinguishes per-message speaker attribution from document-level routing metadata, explains that assistant-role first-person statements belong to the AI assistant, and prevents bank IDs or tags from being treated as the discussed project. Document-level `sender_id`, channel and provider values remain routing metadata; they do not identify every speaker in an appended conversation document.
+Built-in OpenClaw extraction guidance is sent separately from the transcript content and gives Hindsight's extraction LLM interpretation guidance for the retained document. The default distinguishes per-message speaker attribution from document-level routing metadata, explains that assistant-role first-person statements belong to the AI assistant, and prevents bank IDs or tags from being treated as the discussed project. Document-level `sender_id`, channel and provider values remain routing metadata; they do not identify every speaker in an appended conversation document.
 
 Recall queries and retained transcripts strip complete Context Engine, Hindsight Memory, Skill Harness and native Active Memory injection blocks, including legacy memory tags. Standalone Context Engine messages are excluded from retention windows in every mode. Structured retention handles wrappers split across text blocks while preserving other block order. Messages containing only injected context are omitted. This cleanup affects the plugin's query and retention copies; it does not rewrite OpenClaw session history or the main model's input.
 
@@ -477,75 +393,9 @@ For full documentation, configuration options, troubleshooting, and development 
 
 ## Development
 
-To exercise the integration against a running test Hindsight server, set
-`HINDSIGHT_API_URL` to its base URL and run
-`pnpm run test:integration --maxWorkers=1 --no-file-parallelism`. The tests write
-to uniquely named test banks.
+Ubuntu CI uses Node 24.22.1 and 26.12.1. Run `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test` (serial), `pnpm build` (clean compilation), then `pnpm test:plugin-loader`. The loader check registers the compiled entry and compares its advertised tools with the manifest.
 
-## Backfilling Existing OpenClaw History
-
-The package includes a config-aware backfill CLI for importing historical OpenClaw sessions into Hindsight.
-
-Backfill discovers active SQLite transcripts through the host and continues to read legacy JSONL files, including the existing migration archive directory. Retained/reset SQLite transcripts require `--include-retained-sqlite`; this is separate from `--include-archive` / `--exclude-archive`, which keep their migration JSONL meaning. Host reset/deleted file archives and compressed artifacts are not added automatically.
-
-Backfill works with stock OpenClaw `2026.11.6`; no core source patch or custom host build is required. It uses the host's released corpus compatibility function and public session-store and agent-session helpers, without reading the core database schema directly.
-
-`--openclaw-root` selects the configuration and state root. A separate source process reads configuration and resolves the host's canonical store paths. SQLite's online backup API captures each physical store through a read-only connection, including committed WAL data. Another process reads that private snapshot using an isolated state root, home directory and minimal configuration; host admission, restoration or repair can affect only the snapshot. The private layout preserves configured agent ownership and the distinction between default, templated and fixed stores. Before reading, the isolated process must resolve the expected private database; a mismatch stops planning. Original session-store overrides remain authoritative in source metadata. `--profile` is a reporting label and does not select another data directory.
-
-Snapshots are private temporary files outside the selected state root and are removed after their readers exit. They require space for the selected databases. External cold archive files are not copied or read through a fallback to the original store; an unavailable archive makes planning fail before Hindsight initialization. Stores that the host refuses because they require schema or canonical session-key migration also stop planning. Backfill does not run Doctor or migrate the original state.
-
-By default it mirrors the active plugin settings for:
-
-- `bank.dynamic`
-- `bank.granularity`
-- `bank.id` and `bank.agentMap`
-- `baseUrl` and optional `apiKey`
-
-Imports use the first nonblank URL from `--api-url`, `baseUrl`, and
-`HINDSIGHT_API_URL`. Dry runs plan imports offline.
-
-Dry-run example:
-
-```bash
-node dist/backfill.js \
-  --openclaw-root ~/.openclaw \
-  --dry-run
-```
-
-Direct invocation from a built checkout:
-
-```bash
-node dist/backfill.js --openclaw-root ~/.openclaw --dry-run
-```
-
-Migration-oriented overrides are explicit:
-
-```bash
-node dist/backfill.js \
-  --openclaw-root ~/.openclaw \
-  --bank-strategy agent \
-  --agent proj-run \
-  --resume \
-  --max-pending-operations 10
-```
-
-Useful options:
-
-- `--agent <id>` limit import to selected agents
-- `--exclude-archive` ignore `sessions-archive-from-migration_backup`
-- `--include-retained-sqlite` also include retained/reset SQLite transcripts; off by default, independently of migration archives
-- `--bank-strategy mirror-config|agent|fixed`
-- `--resume` skip only entries already finalized as completed
-- `--checkpoint <path>` store progress outside the default location
-- `--wait-until-drained` block until the touched bank queues have finished and checkpoint state can be finalized
-
-Planning retains each source's original messages, tool calls/results, recorded timestamps, provenance and per-message sender attribution, then applies the same retention filtering used by live turns. SQLite snapshots follow the host's visible branch. Missing attribution or timestamps are left unknown.
-
-The plan deduplicates copies by agent and session identity, prefers SQLite as the canonical source, and rejects conflicting copies rather than silently choosing different content. Traversal is deterministic and duplicate copies do not consume the session limit. Document IDs remain `backfill::<bankId>::<agentId>::<sessionId>`, and checkpoint version 1 remains readable. New checkpoint rows record source identity; `filePath` / `file_path` refer only to real JSONL files, while SQLite metadata preserves the host's logical store selector.
-
-Dry-run never initializes Hindsight, enqueues retain requests, saves a checkpoint, or invokes a writable host reader against the original store. The summary distinguishes missing stores, filtered/empty transcripts and duplicate sources. Refused, unreadable, unavailable or conflicting selected sources stop the plan before any Hindsight initialization; `--json` reports an incomplete source plan with `plan_complete: false`. A matching original session header is required to distinguish a valid empty transcript from missing data. Read-only SQLite access may use normal coordination sidecars, so this contract concerns original source data and writable lifecycle operations rather than promising that the filesystem never changes.
-
-Resume still skips only completed checkpoint entries. Entries previously enqueued retain their existing behavior: `--wait-until-drained` waits for that work; otherwise they can be sent again. This does not provide exactly-once delivery after a lost acknowledgement, and existing remote memories are not rewritten by a dry-run.
+The entry point wires a registration-owned client and outbox to recall, retention, and the V2 knowledge tool factory. `src/config.ts` validates the manifest, `src/bank-routing.ts` resolves host identity and validates tool audiences, and `src/sanitize.ts` cleans transcript and query text. `src/recall.ts`, `src/retain.ts` and `src/retain-hooks.ts` implement the automatic paths. `src/client.ts` owns connection readiness and cancellation; `src/outbox.ts` schedules delivery from `src/retain-queue.ts`. `src/knowledge-tools.ts` owns schemas and delegates. `src/turn-context-registry.ts` retains the shared v1 Context Engine contract.
 
 ## Links
 

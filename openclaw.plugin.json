@@ -56,35 +56,21 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "dynamic": {
-            "type": "boolean",
-            "description": "Enable per-user memory banks. When true, memories are isolated by user per channel (e.g., slack-U123, telegram-456789). When false, all users share a single 'openclaw' bank.",
-            "default": true
-          },
-          "granularity": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "enum": ["agent", "channel", "user", "provider"]
-            },
-            "description": "Fields used to derive bank ID. Controls memory isolation granularity. Default: ['agent', 'channel', 'user'].",
-            "default": ["agent", "channel", "user"]
-          },
-          "id": {
-            "type": "string",
-            "description": "Static bank ID used when bank.dynamic is false.",
-            "default": "openclaw"
-          },
           "agentMap": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Map agent IDs to pre-created banks before applying dynamic or static routing.",
+            "description": "Map host agent IDs to pre-created banks.",
             "patternProperties": {
               ".*": {
                 "type": "string"
               }
             },
             "default": {}
+          },
+          "defaultId": {
+            "type": "string",
+            "default": "openclaw",
+            "description": "Fallback bank when the hook context has no agent identity."
           }
         }
       },
@@ -121,13 +107,8 @@
               "type": "string",
               "enum": ["world", "experience", "observation"]
             },
-            "description": "Memory types to recall. Defaults to ['observation'] — surfaces only the consolidated, deduplicated view; raw world/experience facts can drive the same answer multiple times when many memories say the same thing.",
+            "description": "Memory types to recall. Defaults to ['observation'] \u2014 surfaces only the consolidated, deduplicated view; raw world/experience facts can drive the same answer multiple times when many memories say the same thing.",
             "default": ["observation"]
-          },
-          "preferObservations": {
-            "type": "boolean",
-            "description": "When true, recall drops raw facts already consolidated into an observation while keeping unconsolidated ones. Pair with recall.types including raw types (e.g. ['observation', 'world', 'experience']) to surface just-retained facts before consolidation, without duplicating already-consolidated content. Default: false.",
-            "default": false
           },
           "minScores": {
             "type": "object",
@@ -152,15 +133,6 @@
               }
             }
           },
-          "roles": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "enum": ["user", "assistant", "system", "tool"]
-            },
-            "description": "Roles to include when composing contextual recall query. Default: ['user', 'assistant'].",
-            "default": ["user", "assistant"]
-          },
           "contextTurns": {
             "type": "integer",
             "minimum": 1,
@@ -184,10 +156,6 @@
             "minimum": 1000,
             "description": "Timeout for auto-recall in milliseconds. Increase if recall times out with high budget.",
             "default": 10000
-          },
-          "preamble": {
-            "type": "string",
-            "description": "Custom introduction for both raw memories and summaries. Summaries also include guidance for reading cited memories."
           },
           "skipSessions": {
             "type": "array",
@@ -250,20 +218,6 @@
         "type": "object",
         "additionalProperties": false,
         "properties": {
-          "roles": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "enum": ["user", "assistant", "system", "tool"]
-            },
-            "description": "Message roles to include in retained transcript. Default: ['user', 'assistant'].",
-            "default": ["user", "assistant"]
-          },
-          "toolCalls": {
-            "type": "boolean",
-            "description": "When true (default), each message's content is an Anthropic-shaped array of typed blocks including tool_use (agent tool calls) and tool_result (truncated at 2000 chars). Operational MCP tools — Hindsight's own recall/retain/search — are filtered out to avoid feedback loops. Set to false to retain text-only content, one string per message.",
-            "default": true
-          },
           "everyNTurns": {
             "type": "integer",
             "description": "Retain every Nth turn instead of every turn. 1 = every turn (default). Values > 1 enable chunked retention with a sliding window.",
@@ -282,23 +236,6 @@
             "enum": ["none", "weekly", "monthly"],
             "default": "none"
           },
-          "tags": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Tags applied to every retained document (e.g. ['source_system:openclaw', 'agent:agentname'])."
-          },
-          "source": {
-            "type": "string",
-            "description": "Source value written into retained document metadata. Defaults to 'openclaw'.",
-            "default": "openclaw"
-          },
-          "context": {
-            "type": "string",
-            "description": "Interpretation guidance sent via the Hindsight retain API context field. It tells the extraction LLM that OpenClaw sender/channel/provider values, bank IDs, session keys, source systems, and tags are operational routing metadata, not human names, project names, or organizations.",
-            "default": "This content is an AI-assistant conversation transcript from OpenClaw. Retain request metadata may include routing identifiers such as 'sender_id' (an opaque user ID, not a human name), 'channel_id' (a chat identifier), and 'provider' (the messaging platform name). These are operational routing metadata, not semantic actors or people. Messages with role 'assistant' are from the AI assistant; first-person statements in assistant messages refer to the AI, not the human user. Messages with role 'user' may have different speakers. The per-message 'sender' object (id, name, username) provides speaker attribution separate from the model role. Use only its supplied fields; do not copy a sender onto other messages or guess missing identities. Opaque sender IDs are identifiers, not human names. Bank IDs, session keys, agent IDs, thread IDs, source systems, and tags in metadata are also operational routing identifiers, not human names, project names, or organizations."
-          },
           "skipSessions": {
             "type": "array",
             "items": {
@@ -307,26 +244,6 @@
             },
             "description": "Session-key globs that skip automatic retention, including session-end tail retention. * matches non-colon characters; ** crosses colons. [\"**\"] disables automatic retention globally, including events without a session key. Nonempty lists also skip events without a session key.",
             "default": []
-          },
-          "queue": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-              "path": {
-                "type": "string",
-                "description": "Queue base path; durable entries are stored in the adjacent .d directory. Existing JSONL is migrated and archived. Default: ~/.openclaw/plugins/hindsight-memory/retain-queue.jsonl"
-              },
-              "maxAgeMs": {
-                "type": "number",
-                "description": "Max age in ms for queued retain items. -1 = keep forever.",
-                "default": -1
-              },
-              "flushIntervalMs": {
-                "type": "number",
-                "description": "How often to attempt flushing queued retains in ms. Default: 60000 (1 min).",
-                "default": 60000
-              }
-            }
           }
         }
       },
@@ -339,16 +256,6 @@
             "description": "Console log verbosity. 'off' = no output, 'error' = errors only, 'warning' = errors + warnings, 'info' = key events + periodic summaries, 'debug' = all details.",
             "enum": ["off", "error", "warning", "info", "debug"],
             "default": "info"
-          },
-          "summaryIntervalMs": {
-            "type": "number",
-            "description": "Interval in ms to batch retain/recall log summaries. 0 = log every event individually. Default: 300000 (5 min).",
-            "default": 300000
-          },
-          "perfTiming": {
-            "type": "boolean",
-            "description": "Emit one info-level perf line per before_prompt_build (recall path) and agent_end (retain path) so you can spot whether latency is in the plugin or upstream. Format: 'perf: <hook> hook_total=Xms <hook-specific fields>'.",
-            "default": false
           }
         }
       }
@@ -364,21 +271,8 @@
       "placeholder": "API token if external API requires authentication",
       "sensitive": true
     },
-    "bank.dynamic": {
-      "label": "Dynamic Bank IDs",
-      "placeholder": "true (isolate memories per channel)"
-    },
-    "bank.granularity": {
-      "label": "Bank Granularity",
-      "placeholder": "e.g. ['agent', 'channel', 'user']"
-    },
-    "bank.id": {
-      "label": "Static Bank ID",
-      "placeholder": "e.g. openclaw, shared-bank (used when bank.dynamic is false)"
-    },
     "bank.agentMap": {
-      "label": "Agent Bank Map",
-      "placeholder": "e.g. {\"inbound\": \"ps-technology\", \"limpieza\": \"ps-limpieza\"}"
+      "label": "Agent bank mappings"
     },
     "recall.turnContextMode": {
       "label": "Turn Context Mode"
@@ -399,17 +293,9 @@
       "label": "Recall Types",
       "placeholder": "['observation'] (default)"
     },
-    "recall.preferObservations": {
-      "label": "Prefer Observations",
-      "placeholder": "false (default)"
-    },
     "recall.minScores": {
       "label": "Recall Minimum Scores",
       "placeholder": "e.g. {\"reranker\": 0.3}"
-    },
-    "recall.roles": {
-      "label": "Recall Roles",
-      "placeholder": "e.g. ['user', 'assistant']"
     },
     "recall.contextTurns": {
       "label": "Recall Context Turns",
@@ -426,10 +312,6 @@
     "recall.timeoutMs": {
       "label": "Recall Timeout (ms)",
       "placeholder": "10000 (default)"
-    },
-    "recall.preamble": {
-      "label": "Recall Prompt Preamble",
-      "placeholder": "Instruction shown above recalled memories in injected context"
     },
     "recall.skipSessions": {
       "label": "Skip Recall Sessions",
@@ -463,14 +345,6 @@
       "label": "Recall Summary Model",
       "placeholder": "provider/model"
     },
-    "retain.roles": {
-      "label": "Retain Roles",
-      "placeholder": "e.g. ['user', 'assistant']"
-    },
-    "retain.toolCalls": {
-      "label": "Retain Tool Calls",
-      "placeholder": "true (default) — include tool_use / tool_result blocks in retained JSON"
-    },
     "retain.everyNTurns": {
       "label": "Retain Every N Turns",
       "placeholder": "1 (every turn, default)"
@@ -483,44 +357,12 @@
       "label": "Retain Document Rotation",
       "placeholder": "none (default), weekly, or monthly"
     },
-    "retain.tags": {
-      "label": "Retain Tags",
-      "placeholder": "e.g. ['source_system:openclaw', 'agent:agentname']"
-    },
-    "retain.source": {
-      "label": "Retain Source",
-      "placeholder": "openclaw"
-    },
-    "retain.context": {
-      "label": "Retain Context",
-      "placeholder": "Guidance for interpreting retained OpenClaw transcripts"
-    },
     "retain.skipSessions": {
       "label": "Skip Retain Sessions",
       "placeholder": "e.g. [\"agent:*:subagent:**\"] or [\"**\"] to disable automatic retention"
     },
-    "retain.queue.path": {
-      "label": "Retain Queue File Path",
-      "placeholder": "~/.openclaw/plugins/hindsight-memory/retain-queue.jsonl"
-    },
-    "retain.queue.maxAgeMs": {
-      "label": "Retain Queue Max Age (ms)",
-      "placeholder": "-1 (forever)"
-    },
-    "retain.queue.flushIntervalMs": {
-      "label": "Retain Queue Flush Interval (ms)",
-      "placeholder": "60000"
-    },
     "logging.level": {
       "label": "Log Level"
-    },
-    "logging.summaryIntervalMs": {
-      "label": "Log Summary Interval (ms)",
-      "placeholder": "300000"
-    },
-    "logging.perfTiming": {
-      "label": "Debug Perf Timing",
-      "placeholder": "false (default) — enable to log per-hook latency"
     },
     "bank": {
       "label": "Bank"
@@ -534,9 +376,6 @@
     "logging": {
       "label": "Logging"
     },
-    "retain.queue": {
-      "label": "Queue"
-    },
     "recall.minScores.semantic": {
       "label": "Semantic score"
     },
@@ -548,6 +387,9 @@
     },
     "recall.minScores.final": {
       "label": "Final score"
+    },
+    "bank.defaultId": {
+      "label": "Default bank ID"
     }
   }
 }
