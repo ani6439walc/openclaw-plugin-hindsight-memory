@@ -169,7 +169,7 @@ Remove `recall.preferObservations`, `recall.preamble`, `recall.roles`, `retain.t
 | `recall.minTriggerChars`  | `5`               | Minimum cleaned current query length for automatic recall, before conversation context is added. Positive integer, counted in JavaScript UTF-16 code units (most Chinese characters count as one). Set to `1` to allow single-character requests; empty and operational inputs remain excluded. |
 | `recall.decision`         | —                 | Optional [Decision gate](#gate-automatic-recall-with-a-decision-model) for automatic recall.                                                                                                                                                                                                    |
 | `recall.maxQueryChars`    | `800`             | Maximum character length for the composed recall query before calling recall.                                                                                                                                                                                                                   |
-| `recall.turnContextMode`  | `"hook"`          | For user-position recall, `hook` uses the prompt hook, `context-engine` delegates to the v1 Context Engine, and `auto` uses the hook when the engine has no attempt recorded for this turn.                                                                                                     |
+| `recall.turnContextMode`  | `"hook"`          | For user-position recall, `hook` uses the prompt hook, `context-engine` delegates to the v1 Context Engine, and `auto` uses the hook if the engine made no attempt or deferred for a missing audience and the hook supplies one.                                                                |
 | `baseUrl`                 | —                 | Required remote server URL; defaults to `HINDSIGHT_API_URL`                                                                                                                                                                                                                                     |
 | `apiKey`                  | —                 | Auth token for external API. Falls back to `HINDSIGHT_API_TOKEN`. **Sensitive** — set via `openclaw config set ... --ref-source env --ref-id HINDSIGHT_API_TOKEN`.                                                                                                                              |
 | `logging.level`           | `"info"`          | Choose `off`, `error`, `warning`, `info`, or `debug`.                                                                                                                                                                                                                                           |
@@ -347,7 +347,10 @@ resolved `api.pluginConfig`; SDK imports use focused public subpaths.
   empty string skips recall, including image-only requests; it never falls back
   to history. The prepared prompt is used only when the harness omits the field.
 - `agent_end` captures turns at the configured retention cadence. `session_end`
-  flushes pending turns through `ctx.endedTranscript.readTail(...)`, bounded to
+  first requires an authorized bank route. OpenClaw's current `session_end` context
+  omits `memoryAudience`, so an unmapped agent skips the tail before reading it.
+  An explicit `bank.agentMap` entry authorizes the flush. See [Bank routing](#bank-routing).
+  The handler reads pending turns through `ctx.endedTranscript.readTail(...)`, bounded to
   1,000 messages and 2 MiB, while the handler is active. If the reader is absent or unavailable, the flush is
   skipped; the plugin does not read a session JSONL file as a fallback. The host
   may truncate the tail to its limits, so very large pending windows can be

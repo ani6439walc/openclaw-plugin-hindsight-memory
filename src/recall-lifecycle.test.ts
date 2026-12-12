@@ -417,6 +417,55 @@ describe("automatic recall service lifecycle", () => {
         }
       },
     );
+    it.each(["injected", "empty", "timeout", "decision skip"] as const)(
+      "keeps an authorized %s contributor attempt from repeating in the hook",
+      async (outcome) => {
+        const { evaluate, recall } = await configure("auto", {
+          bank: { agentMap: {} },
+        });
+        if (outcome === "empty") recall.mockResolvedValue({ results: [] });
+        if (outcome === "timeout")
+          recall.mockRejectedValue(
+            new DOMException("deadline", "TimeoutError"),
+          );
+        if (outcome === "decision skip")
+          evaluate.mockResolvedValue(
+            decisionAnswer({ type: "boolean", probabilityTrue: 0 }),
+          );
+        const request = makeRequest({
+          memoryAudience: { kind: "owner-private", agentId: "main" },
+        });
+        const prepared = await registry.list()[0].prepareTurnContext(request);
+        if (outcome === "injected")
+          expect(prepared?.ephemeralContext).toContain("A fixture observation");
+        else expect(prepared).toBeNull();
+        registry.markAttempted({
+          contributorId: "hindsight-memory",
+          sessionId,
+          runId: ctx.runId,
+          record: {
+            assemblyId: request.assemblyId,
+            promptHash: hashTurnPrompt(request.prompt),
+            attemptedAtMs: Date.now(),
+            status:
+              outcome === "injected" || outcome === "timeout"
+                ? outcome
+                : "skipped",
+          },
+        });
+        expect(
+          await hooks.get("before_prompt_build")!(event, {
+            ...ctx,
+            sessionId,
+            memoryAudience: request.memoryAudience,
+          }),
+        ).toBeUndefined();
+        expect(recall).toHaveBeenCalledTimes(
+          outcome === "decision skip" ? 0 : 1,
+        );
+        expect(evaluate).toHaveBeenCalledOnce();
+      },
+    );
     it("prepares the same block and correlated stages as the hook and reuses it across failover", async () => {
       const { evaluate, recall } = await configure("auto", {
         recall: { summary: { enabled: true } },

@@ -8,7 +8,11 @@ import type {
 import { createHash, randomUUID } from "node:crypto";
 import { scopeClient, type ClientLifecycle } from "./client.js";
 import { summarizeRecall } from "./recall-summary.js";
-import { resolveMemoryBank, resolveSessionIdentity } from "./bank-routing.js";
+import {
+  MISSING_SESSION_AUDIENCE,
+  resolveMemoryBank,
+  resolveSessionIdentity,
+} from "./bank-routing.js";
 import {
   compileSessionPatterns,
   shouldSkipSession,
@@ -173,7 +177,9 @@ export function createRecall(
       messages: readonly unknown[];
     },
     ctx: PluginHookAgentContext,
-    request?: Pick<TurnContextRequest, "budgetMs" | "signal">,
+    request?: Pick<TurnContextRequest, "budgetMs" | "signal"> & {
+      onMissingAudience?: () => void;
+    },
   ): Promise<TurnContextContribution | null> {
     const hookStarted = performance.now();
     const settings = api.config.plugins?.entries?.["hindsight-memory"]?.hooks;
@@ -240,6 +246,8 @@ export function createRecall(
       const sessionKeyForCache = sessionKey;
       const { bankId, identityError } = resolveMemoryBank(ctx, pluginConfig);
       if (identityError !== undefined) {
+        if (identityError === MISSING_SESSION_AUDIENCE)
+          request?.onMissingAudience?.();
         debug(`Skipping recall: ${identityError}`);
         return null;
       }

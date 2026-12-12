@@ -128,6 +128,9 @@ function externalChannelScope(
     return undefined;
   return provider ? `${provider}:${channel}` : channel;
 }
+export const MISSING_SESSION_AUDIENCE =
+  "missing host-prepared memoryAudience for session.";
+
 type BankResolution =
   | { bankId: string; identityError?: undefined }
   | { bankId?: undefined; identityError: string };
@@ -200,7 +203,7 @@ export function resolveMemoryBank(
   if (mapped) return { bankId: mapped };
   if (!audience && hasSession)
     return {
-      identityError: "missing host-prepared memoryAudience for session.",
+      identityError: MISSING_SESSION_AUDIENCE,
     };
 
   const privateBank = encodeURIComponent(agent);

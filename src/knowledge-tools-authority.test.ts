@@ -268,22 +268,69 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     },
   );
 
-  it("skips an unmapped assembly when only a different session incarnation has a captured audience", async () => {
-    registerPluginWithConfig({ recall: { turnContextMode: "auto" } });
-    const result = await prepareContributor({
-      agentId: "bot",
-      sessionKey: hostKey,
-      run: {
+  it.each([undefined, "", "previous"])(
+    "requires a matching captured session incarnation before inheriting its audience (sessionId=%s)",
+    async (sessionId) => {
+      registerPluginWithConfig({ recall: { turnContextMode: "auto" } });
+      const assertMemoryAudienceCurrent = vi.fn();
+      const result = await prepareContributor({
         agentId: "bot",
         sessionKey: hostKey,
-        sessionId: "previous",
-        memoryAudience: owner,
-        capturedAtMs: 0,
-      },
-    });
-    expect(result).toBeNull();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
+        run: {
+          agentId: "bot",
+          sessionKey: hostKey,
+          sessionId,
+          memoryAudience: owner,
+          assertMemoryAudienceCurrent,
+          capturedAtMs: 0,
+        },
+      });
+      expect(result).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(assertMemoryAudienceCurrent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["auto", "context-engine"] as const)(
+    "hands off a v1 missing-audience skip only in auto mode (%s)",
+    async (mode) => {
+      registerPluginWithConfig({ recall: { turnContextMode: mode } });
+      const { getOrCreateTurnContextRegistry, hashTurnPrompt } =
+        await import("./turn-context-registry.js");
+      const registry = getOrCreateTurnContextRegistry();
+      const sessionId = "v1-legacy-" + mode;
+      const ctx = { agentId: "bot", sessionKey: hostKey, sessionId };
+      try {
+        expect(await prepareContributor(ctx)).toBeNull();
+        registry.markAttempted({
+          contributorId: "hindsight-memory",
+          sessionId,
+          record: {
+            assemblyId: "assembly",
+            status: "skipped",
+            promptHash: hashTurnPrompt(prompt),
+            attemptedAtMs: Date.now(),
+          },
+        });
+        expect(await promptHook({ prompt, messages }, ctx)).toBeUndefined();
+        expect(fetchMock).not.toHaveBeenCalled();
+        const hookCtx = { ...ctx, memoryAudience: owner };
+        const result = await promptHook({ prompt, messages }, hookCtx);
+        if (mode === "auto")
+          expect(result?.prependContext).toContain("verified-fact");
+        else expect(result).toBeUndefined();
+        expect(await promptHook({ prompt, messages }, hookCtx)).toBeUndefined();
+        expect(
+          fetchMock.mock.calls.filter(([url]) =>
+            extractFetchUrl(url).includes("/memories/recall"),
+          ),
+        ).toHaveLength(mode === "auto" ? 1 : 0);
+      } finally {
+        registry.clearAttempts({ sessionId });
+      }
+    },
+  );
+
   it("registers V2 tool descriptor ({ contextVersion: 2, create }) and allows metadata-only catalog creation", () => {
     const descriptor = registerPluginWithConfig();
 

@@ -4,6 +4,7 @@ import {
   getOrCreateTurnContextRegistry,
   hashTurnPrompt,
 } from "./turn-context-registry.js";
+import { resolveMemoryBank } from "./bank-routing.js";
 import { getPluginConfig } from "./config.js";
 import { registerKnowledgeTools } from "./knowledge-tools.js";
 import { registerRetainHooks } from "./retain-hooks.js";
@@ -33,6 +34,23 @@ function registerPlugin(api: OpenClawPluginApi) {
   const usesContextEngine =
     full && pluginConfig.recall.turnContextMode !== "hook";
   let unregisterContributor: (() => void) | undefined;
+  // The v1 registry records every null contribution as skipped. Keep the
+  // missing-audience exception local to this registration and assembly.
+  const deferred: { assemblyId: string; sessionId: string; runId?: string }[] =
+    [];
+  function deferredIndex(
+    assemblyId: string,
+    sessionId?: string,
+    runId?: string,
+  ) {
+    return deferred.findIndex(
+      (entry) =>
+        entry.assemblyId === assemblyId &&
+        (sessionId
+          ? entry.sessionId === sessionId
+          : !!runId && entry.runId === runId),
+    );
+  }
   let disposed = false;
   function registerContributor() {
     if (!usesContextEngine || unregisterContributor || disposed) return;
@@ -41,16 +59,18 @@ function registerPlugin(api: OpenClawPluginApi) {
       id: "hindsight-memory",
       priority: 10,
       prepareTurnContext(request) {
+        if (lifetime.signal.aborted) return Promise.resolve(null);
         const { run } = request;
         // A request may override captured run metadata. Only inherit authority
         // from the run when its supplied identity still agrees with this request.
         const sameRun =
+          !!run?.sessionId?.trim() &&
+          run.sessionId === request.sessionId &&
           !(
             request.sessionKey &&
             run?.sessionKey &&
             request.sessionKey !== run.sessionKey
           ) &&
-          !(run?.sessionId && request.sessionId !== run.sessionId) &&
           !(request.agentId && run?.agentId && request.agentId !== run.agentId);
         const audienceSource =
           request.memoryAudience !== undefined
@@ -58,6 +78,8 @@ function registerPlugin(api: OpenClawPluginApi) {
             : sameRun
               ? run
               : undefined;
+        const previous = deferredIndex(request.assemblyId, request.sessionId);
+        if (previous >= 0) deferred.splice(previous, 1);
         return prepareHindsightTurnContext(
           request,
           {
@@ -85,6 +107,15 @@ function registerPlugin(api: OpenClawPluginApi) {
             workspaceDir: request.workspaceDir ?? run?.workspaceDir,
           },
           {
+            onMissingAudience() {
+              if (pluginConfig.recall.turnContextMode !== "auto") return;
+              deferred.push({
+                assemblyId: request.assemblyId,
+                sessionId: request.sessionId,
+                runId: run?.runId,
+              });
+              if (deferred.length > 512) deferred.shift();
+            },
             budgetMs: request.budgetMs,
             signal: AbortSignal.any([request.signal, lifetime.signal]),
           },
@@ -103,6 +134,7 @@ function registerPlugin(api: OpenClawPluginApi) {
     outbox.stop();
     clear();
     clearRetain();
+    deferred.length = 0;
     unregisterContributor?.();
   }
   api.lifecycle?.onDispose?.(() => {
@@ -117,6 +149,7 @@ function registerPlugin(api: OpenClawPluginApi) {
       lifecycle.reset();
       clear();
       clearRetain();
+      deferred.length = 0;
       registerContributor();
       outbox.start();
       await lifecycle.ready();
@@ -134,7 +167,26 @@ function registerPlugin(api: OpenClawPluginApi) {
         sessionKey: ctx?.sessionKey,
         promptHash: hashTurnPrompt(event.currentUserMessage ?? event.prompt),
       });
-      if (attempted) return;
+      if (attempted) {
+        if (
+          pluginConfig.recall.turnContextMode !== "auto" ||
+          attempted.status !== "skipped"
+        )
+          return;
+        const index = deferredIndex(
+          attempted.assemblyId,
+          ctx?.sessionId,
+          ctx?.runId,
+        );
+        if (
+          index < 0 ||
+          !ctx?.memoryAudience ||
+          resolveMemoryBank(ctx, pluginConfig).identityError !== undefined
+        )
+          return;
+        // Claim synchronously so repeated or concurrent hooks cannot both recall.
+        deferred.splice(index, 1);
+      }
       if (pluginConfig.recall.turnContextMode === "context-engine") {
         api.logger?.debug?.(
           "Context Engine did not attempt recall; skipping before_prompt_build",
