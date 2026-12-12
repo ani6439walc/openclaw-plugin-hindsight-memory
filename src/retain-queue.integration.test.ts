@@ -3,9 +3,8 @@ import { existsSync, mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { RetainQueue } from "./retain-queue.js";
-import registerPlugin, {
-  type AsyncRetainOperationIdCapability,
-} from "./index.js";
+import registerPlugin from "./index.js";
+
 import type {
   OpenClawPluginApi,
   PluginHookAgentContext,
@@ -25,11 +24,7 @@ afterEach(() => {
   }
 });
 
-function makeApi(
-  queuePath: string,
-  flushIntervalMs: number,
-  extraConfig: import("./types.js").PluginConfig = {},
-): {
+function makeApi(extraConfig: import("./types.js").PluginConfig = {}): {
   api: OpenClawPluginApi;
   service: () => OpenClawPluginService;
   agentEnd: () => PluginHookHandler<"agent_end">;
@@ -46,13 +41,8 @@ function makeApi(
       ...extraConfig,
       retain: {
         ...extraConfig.retain,
-        queue: {
-          path: queuePath,
-          flushIntervalMs,
-          ...extraConfig.retain?.queue,
-        },
       },
-      bank: { dynamic: false, id: "integration-bank", ...extraConfig.bank },
+      bank: { agentMap: { main: "integration-bank" }, ...extraConfig.bank },
       recall: { skipSessions: ["**"], ...extraConfig.recall },
     },
     registerService(config) {
@@ -97,24 +87,13 @@ interface FakeServer {
   retainUrls: string[];
   /** How many `/version` probes have been answered (or refused). */
   versionRequests: () => number;
-  /** "unknown" makes the probe throw, mimicking an unreachable /version. */
-  setCapability: (next: AsyncRetainOperationIdCapability) => void;
+  restoreVersion: () => void;
   /** Make the next N retain POSTs fail after the server has seen the body. */
   failRetains: (count: number) => void;
-  /** Hold the next probe open; resolves once the handler has been entered. */
-  deferNextVersion: () => Promise<void>;
-  releaseDeferredVersion: () => void;
 }
-
-function installFakeServer(
-  initial: AsyncRetainOperationIdCapability,
-): FakeServer {
-  let capability = initial;
+function installFakeServer(versionAvailable = true): FakeServer {
   let versionRequests = 0;
   let retainFailures = 0;
-  let deferNext = false;
-  let resolveDeferred: ((response: Response) => void) | undefined;
-  let notifyDeferredStarted: (() => void) | undefined;
   const retainBodies: Array<Record<string, unknown>> = [];
   const retainUrls: string[] = [];
 
@@ -130,18 +109,10 @@ function installFakeServer(
       }
       if (request.url.endsWith("/version")) {
         versionRequests++;
-        if (deferNext) {
-          deferNext = false;
-          notifyDeferredStarted?.();
-          return await new Promise<Response>((resolve) => {
-            resolveDeferred = resolve;
-          });
-        }
-        if (capability === "unknown")
-          throw new Error("version probe unavailable");
+        if (!versionAvailable) throw new Error("version probe unavailable");
         return new Response(
           JSON.stringify({
-            api_version: capability === "supported" ? "0.8.6" : "0.8.5",
+            api_version: "1.3.1",
             features: { store_document_text: true },
           }),
           { status: 200, headers: { "content-type": "application/json" } },
@@ -180,28 +151,11 @@ function installFakeServer(
     retainBodies,
     retainUrls,
     versionRequests: () => versionRequests,
-    setCapability: (next) => {
-      capability = next;
+    restoreVersion: () => {
+      versionAvailable = true;
     },
     failRetains: (count) => {
       retainFailures = count;
-    },
-    deferNextVersion: () => {
-      deferNext = true;
-      return new Promise<void>((resolve) => {
-        notifyDeferredStarted = resolve;
-      });
-    },
-    releaseDeferredVersion: () => {
-      resolveDeferred?.(
-        new Response(
-          JSON.stringify({
-            api_version: "0.8.6",
-            features: { store_document_text: true },
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        ),
-      );
     },
   };
 }
@@ -228,20 +182,21 @@ function conversation(text: string, session: string) {
 function makeQueuePath(): string {
   const dir = mkdtempSync(join(tmpdir(), "hindsight-retain-integration-"));
   tempDirs.push(dir);
-  return join(dir, "retains.jsonl");
+  vi.stubEnv("OPENCLAW_STATE_DIR", dir);
+  return join(dir, "plugins", "hindsight-memory", "retain-queue.jsonl.d");
 }
 
 function readQueue(queuePath: string): Array<{ operationId?: string }> {
-  return new RetainQueue({ filePath: queuePath }).peek();
+  return new RetainQueue(queuePath).peek();
 }
 
 describe("retain queue idempotent replay", () => {
   it("replays a lost acknowledgement under the id the first attempt already carried", async () => {
     vi.useFakeTimers();
     const queuePath = makeQueuePath();
-    const server = installFakeServer("supported");
+    const server = installFakeServer();
 
-    const first = makeApi(queuePath, 1_000);
+    const first = makeApi();
     const firstService = first.service();
     await firstService.start();
 
@@ -264,10 +219,10 @@ describe("retain queue idempotent replay", () => {
     await firstService.stop();
 
     // A restart must not mint a new id for work the server may already hold.
-    const second = makeApi(queuePath, 1_000);
+    const second = makeApi();
     const secondService = second.service();
     await secondService.start();
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(60_000);
 
     await vi.waitFor(() => expect(server.retainBodies).toHaveLength(2));
     expect(server.retainBodies[1].operation_id).toBe(sentId);
@@ -278,11 +233,11 @@ describe("retain queue idempotent replay", () => {
   it("persists before sending when /version is unreachable, then delivers when it answers", async () => {
     vi.useFakeTimers();
     const queuePath = makeQueuePath();
-    const server = installFakeServer("unknown");
+    const server = installFakeServer(false);
 
-    const api = makeApi(queuePath, 1_000);
+    const api = makeApi();
     const service = api.service();
-    await service.start();
+    await expect(service.start()).rejects.toThrow(/version/);
 
     server.failRetains(1);
     const { event, ctx } = conversation(
@@ -291,22 +246,22 @@ describe("retain queue idempotent replay", () => {
     );
     await api.agentEnd()(event, ctx);
 
-    // The durable outbox waits for capability detection before any send.
+    // A failed version check leaves the original append request on disk.
     expect(server.retainBodies).toHaveLength(0);
     const queued = readQueue(queuePath);
     expect(queued).toHaveLength(1);
     expect(queued[0].operationId).toMatch(UUID_RE);
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(server.retainBodies).toHaveLength(0);
     expect(readQueue(queuePath)).toHaveLength(1);
 
-    server.setCapability("supported");
-    await vi.advanceTimersByTimeAsync(1_000);
+    server.restoreVersion();
+    await vi.advanceTimersByTimeAsync(60_000);
     // First delivery loses its acknowledgement, so the exact identity survives.
     await vi.waitFor(() => expect(server.retainBodies).toHaveLength(1));
     expect(server.retainBodies[0].operation_id).toBe(queued[0].operationId);
     expect(readQueue(queuePath)).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => expect(server.retainBodies).toHaveLength(2));
     expect(server.retainBodies[1].operation_id).toBe(queued[0].operationId);
     await service.stop();
@@ -315,16 +270,16 @@ describe("retain queue idempotent replay", () => {
   it("stops probing /version once the capability is known and the queue is empty", async () => {
     vi.useFakeTimers();
     const queuePath = makeQueuePath();
-    const server = installFakeServer("supported");
+    const server = installFakeServer();
 
-    const api = makeApi(queuePath, 1_000);
+    const api = makeApi();
     const service = api.service();
     await service.start();
 
     const first = conversation("First turn.", "probe-1");
     await api.agentEnd()(first.event, first.ctx);
     const afterFirstRetain = server.versionRequests();
-    expect(afterFirstRetain).toBeGreaterThan(0); // resolved "unknown" once
+    expect(afterFirstRetain).toBeGreaterThan(0);
 
     const second = conversation("Second turn.", "probe-2");
     await api.agentEnd()(second.event, second.ctx);
@@ -336,40 +291,15 @@ describe("retain queue idempotent replay", () => {
     await vi.waitFor(() => expect(server.retainBodies).toHaveLength(2));
     await service.stop();
   });
-
-  it("does not replay against a client that a restart has already replaced", async () => {
-    vi.useFakeTimers();
-    const queuePath = makeQueuePath();
-    const server = installFakeServer("supported");
-
-    const first = makeApi(queuePath, 1_000);
-    const firstService = first.service();
-    await firstService.start();
-    server.failRetains(1);
-    const { event, ctx } = conversation("Queued before the restart.", "stale");
-    await first.agentEnd()(event, ctx);
-    expect(readQueue(queuePath)).toHaveLength(1);
-
-    // Stop the service while its flush is blocked inside the capability probe.
-    const probeEntered = server.deferNextVersion();
-    const timerAdvance = vi.advanceTimersByTimeAsync(1_000);
-    await probeEntered;
-    await firstService.stop();
-    server.releaseDeferredVersion();
-    await timerAdvance;
-
-    // The stopped generation must not resume against a restarted client.
-    await vi.waitFor(() => expect(server.retainBodies).toHaveLength(1));
-    expect(readQueue(queuePath)).toHaveLength(1);
-  });
 });
 
 describe("retain document rotation", () => {
   it("appends within the same ISO week and rotates at Monday midnight in the configured timezone", async () => {
     vi.stubEnv("TZ", "UTC");
     vi.useFakeTimers({ toFake: ["Date"] });
-    const server = installFakeServer("supported");
-    const harness = makeApi(makeQueuePath(), 1_000, {
+    const server = installFakeServer();
+    makeQueuePath();
+    const harness = makeApi({
       retain: { documentRotation: "weekly" },
     });
     harness.api.config.agents = { defaults: { userTimezone: "Asia/Taipei" } };
@@ -405,8 +335,8 @@ describe("retain document rotation", () => {
 describe("per-message sender retention (#10)", () => {
   it("preserves each sender through live queued session appends", async () => {
     const queuePath = makeQueuePath();
-    const server = installFakeServer("supported");
-    const api = makeApi(queuePath, 1_000);
+    const server = installFakeServer();
+    const api = makeApi();
     const service = api.service();
     await service.start();
     try {
@@ -471,12 +401,13 @@ describe("session_end flushes the un-retained tail (#4341)", () => {
   // saw a payload with no `messages`, and the tail was dropped in silence. Only an
   // end-to-end retain proves the forced flush now reaches the server.
   it("retains the turns after the last cadence boundary when the session closes", async () => {
+    vi.useFakeTimers();
     const queuePath = makeQueuePath();
-    const server = installFakeServer("supported");
+    const server = installFakeServer();
 
     // retainEveryNTurns: 3 — two turns sit below the cadence boundary, so nothing
     // has been retained when the session ends.
-    const api = makeApi(queuePath, 1_000, {
+    const api = makeApi({
       retain: { everyNTurns: 3, overlapTurns: 1 },
     });
     const service = api.service();
@@ -550,6 +481,7 @@ describe("session_end flushes the un-retained tail (#4341)", () => {
     expect(readTail).toHaveBeenCalledOnce();
     // session_end persists first; the background service delivers after it returns.
     expect(readQueue(queuePath)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => expect(server.retainBodies).toHaveLength(1), {
       timeout: 2500,
     });
@@ -574,9 +506,9 @@ describe("session_end flushes the un-retained tail (#4341)", () => {
 
   it("skips the flush when the host reports no transcript", async () => {
     const queuePath = makeQueuePath();
-    const server = installFakeServer("supported");
+    const server = installFakeServer();
 
-    const api = makeApi(queuePath, 1_000, {
+    const api = makeApi({
       retain: { everyNTurns: 3, overlapTurns: 1 },
     });
     const service = api.service();
@@ -624,13 +556,19 @@ describe("session_end flushes the un-retained tail (#4341)", () => {
 });
 
 // The bank id lives in the retain URL, so these pin the routing itself rather than
-// deriveBankId's return value — what would break is a call site reaching the client
+// the resolver's return value — what would break is a call site reaching the client
 // without consulting the map. (#3890)
 describe("agentBankMap routes retains to the mapped bank", () => {
   const ctxFor = (agentId: string, session: string) =>
     ({
       agentId,
       sessionKey: `agent:${agentId}:discord:direct:${session}`,
+      memoryAudience: {
+        kind: "conversation",
+        agentId,
+        sessionId: session,
+        sessionKey: `agent:${agentId}:discord:direct:${session}`,
+      },
       messageProvider: "discord",
       channelId: `direct:${session}`,
       senderId: `user-${session}`,
@@ -646,12 +584,9 @@ describe("agentBankMap routes retains to the mapped bank", () => {
 
   it("sends mapped agents to one shared bank and leaves an unmapped one derived", async () => {
     const queuePath = makeQueuePath();
-    const server = installFakeServer("supported");
-    const api = makeApi(queuePath, 1_000, {
+    const server = installFakeServer();
+    const api = makeApi({
       bank: {
-        dynamic: true,
-        id: undefined,
-        granularity: ["agent", "channel", "user"],
         agentMap: { inbound: "ps-technology", outbound: "ps-technology" },
       },
     });
@@ -675,33 +610,9 @@ describe("agentBankMap routes retains to the mapped bank", () => {
     // Two different agents, one named bank.
     expect(server.retainUrls[0]).toContain("/banks/ps-technology/");
     expect(server.retainUrls[1]).toContain("/banks/ps-technology/");
-    // The unmapped agent keeps the bank it would have derived anyway.
-    expect(server.retainUrls[2]).toContain("stranger");
-    expect(server.retainUrls[2]).not.toContain("ps-technology");
-
-    await service.stop();
-  });
-
-  it("overrides a static bank for mapped agents only", async () => {
-    const queuePath = makeQueuePath();
-    const server = installFakeServer("supported");
-    // The harness config is dynamicBankId:false — without the map every agent
-    // would share `integration-bank`.
-    const api = makeApi(queuePath, 1_000, {
-      bank: { agentMap: { limpieza: "ps-limpieza" } },
-    });
-    const service = api.service();
-    await service.start();
-
-    await api.agentEnd()(
-      oneTurn("The crew starts at 06:00."),
-      ctxFor("limpieza", "s1"),
+    expect(server.retainUrls[2]).toContain(
+      `/banks/${encodeURIComponent("stranger::discord%3Adirect%3As3")}/`,
     );
-    await api.agentEnd()(oneTurn("Anything else."), ctxFor("other", "s2"));
-
-    expect(server.retainUrls).toHaveLength(2);
-    expect(server.retainUrls[0]).toContain("/banks/ps-limpieza/");
-    expect(server.retainUrls[1]).toContain("/banks/integration-bank/");
 
     await service.stop();
   });

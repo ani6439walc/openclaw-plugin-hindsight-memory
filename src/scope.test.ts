@@ -52,7 +52,6 @@ let queuePath: string;
 let service: Service | undefined;
 let recall: PluginHookHandler<"before_prompt_build">;
 let retain: PluginHookHandler<"agent_end">;
-let dispatch: PluginHookHandler<"before_dispatch">;
 let end: PluginHookHandler<"session_end">;
 let module: typeof import("./index.js");
 let Client: typeof import("@vectorize-io/hindsight-client").HindsightClient;
@@ -65,14 +64,20 @@ beforeEach(async () => {
   module = await import("./index.js");
   Client = (await import("@vectorize-io/hindsight-client")).HindsightClient;
   directory = mkdtempSync(join(tmpdir(), "hindsight-session-scope-"));
-  queuePath = join(directory, "queue.jsonl");
+  vi.stubEnv("OPENCLAW_STATE_DIR", directory);
+  queuePath = join(
+    directory,
+    "plugins",
+    "hindsight-memory",
+    "retain-queue.jsonl.d",
+  );
   vi.stubGlobal(
     "fetch",
     vi.fn(
       async () =>
         new Response(
           JSON.stringify({
-            api_version: "0.10.2",
+            api_version: "1.3.1",
             features: { store_document_text: true },
             results: [
               {
@@ -100,6 +105,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await service?.stop();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   rmSync(directory, { recursive: true, force: true });
 });
@@ -113,12 +119,10 @@ function register(config: import("./types.js").PluginConfig = {}) {
       ...config,
       bank: {
         agentMap: { librarian: "librarian" },
-        granularity: ["agent"],
         ...config.bank,
       },
       retain: {
         ...config.retain,
-        queue: { path: queuePath, ...config.retain?.queue },
       },
       recall: { timeoutMs: 1000, ...config.recall },
     },
@@ -145,7 +149,6 @@ function register(config: import("./types.js").PluginConfig = {}) {
     on(name, handler) {
       if (name === "before_prompt_build") recall = handler;
       if (name === "agent_end") retain = handler;
-      if (name === "before_dispatch") dispatch = handler;
       if (name === "session_end") end = handler;
     },
     logger: { info() {}, warn() {}, error() {} },
@@ -155,7 +158,7 @@ function register(config: import("./types.js").PluginConfig = {}) {
 }
 
 function queued() {
-  return new RetainQueue({ filePath: queuePath }).peek();
+  return new RetainQueue(queuePath).peek();
 }
 
 it("can register again after invalid scope is corrected", () => {
@@ -217,18 +220,13 @@ describe.each(["cron", "subagent", "heartbeat"] as const)(
       [false, true],
       [true, true],
     ])(
-      "independently skips recall=%s and retain=%s after dispatch",
+      "independently skips recall=%s and retain=%s",
       async (skipRecall, skipRetain) => {
         const pattern = `agent:*:${type}:**`;
         register({
           recall: { skipSessions: skipRecall ? [pattern] : [] },
           retain: { skipSessions: skipRetain ? [pattern] : [] },
         });
-        const ctx = context(type);
-        await dispatch(
-          { sessionKey: ctx.sessionKey, channel: ctx.messageProvider ?? type },
-          ctx,
-        );
         await run(type);
         expect(Client.prototype.recall).toHaveBeenCalledTimes(
           skipRecall ? 0 : 1,
@@ -426,4 +424,11 @@ it("keeps explicit tools usable when both automatic actions are globally skipped
   const tool = tools.find((candidate) => candidate.name === "memory_recall")!;
   const result = await tool.execute("explicit-recall", { query: task });
   expect(JSON.stringify(result)).toContain("A verified storage decision");
+});
+
+it("excludes temp sessions from automatic recall and retain even with an explicit mapping", async () => {
+  register();
+  await run("cron", { ...ordinaryContext, sessionKey: "temp:transient" });
+  expect(Client.prototype.recall).not.toHaveBeenCalled();
+  expect(queued()).toHaveLength(0);
 });

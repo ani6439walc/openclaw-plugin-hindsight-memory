@@ -10,13 +10,14 @@ import {
   openSync,
   closeSync,
   fsyncSync,
-  chmodSync,
 } from "fs";
-import { readdir, readFile, rename, unlink } from "fs/promises";
+import { readdir, readFile, rename } from "fs/promises";
 import { randomUUID, createHash } from "crypto";
-import { basename, dirname, join, resolve } from "path";
+import { dirname, join, resolve } from "path";
 
-export interface QueuedRetainPayload {
+const ORDERED_FILENAME = /^\d{16}-\d{30}-[a-f0-9]{64}\.json$/;
+
+interface QueuedRetainPayload {
   content: string;
   documentId?: string;
   context?: string;
@@ -25,18 +26,13 @@ export interface QueuedRetainPayload {
   operationId?: string;
   updateMode?: "replace" | "append";
 }
-export interface QueuedRetain extends QueuedRetainPayload {
+interface QueuedRetain extends QueuedRetainPayload {
   id: string;
   bankId: string;
   documentId: string;
   metadata: Record<string, unknown>;
   createdAt: string;
   createdOrder?: string;
-}
-export interface RetainQueueOptions {
-  /** Legacy JSONL path; new entries live in the adjacent `<filePath>.d` directory. */
-  filePath: string;
-  maxAgeMs?: number;
 }
 function parseQueuedRetain(raw: string): QueuedRetain | undefined {
   try {
@@ -67,35 +63,11 @@ function compareQueuedRetains(a: QueuedRetain, b: QueuedRetain): number {
 
 export class RetainQueue {
   readonly directory: string;
-  private readonly maxAgeMs: number;
   private readonly files = new Map<string, string>();
-  constructor(opts: RetainQueueOptions) {
-    this.directory = resolve(opts.filePath + ".d");
-    this.maxAgeMs = opts.maxAgeMs ?? -1;
+  constructor(directory: string) {
+    this.directory = resolve(directory);
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     this.syncDirectory(dirname(this.directory));
-    // Stable filenames let an interrupted migration resume without duplicating rows.
-    if (existsSync(opts.filePath)) {
-      for (const line of readFileSync(opts.filePath, "utf8").split("\n")) {
-        const item = parseQueuedRetain(line);
-        if (!item) continue;
-        if (!existsSync(this.path(item.id))) this.write(item);
-      }
-      // Keep the original (including malformed lines) for recovery.
-      try {
-        if (process.platform !== "win32") chmodSync(opts.filePath, 0o600);
-        renameSync(
-          opts.filePath,
-          opts.filePath +
-            (existsSync(opts.filePath + ".migrated")
-              ? `.migrated-${randomUUID()}`
-              : ".migrated"),
-        );
-        this.syncDirectory(dirname(resolve(opts.filePath)));
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      }
-    }
   }
   enqueue(
     bankId: string,
@@ -123,42 +95,31 @@ export class RetainQueue {
     signal?: AbortSignal,
   ): Promise<{ items: QueuedRetain[]; pending: number }> {
     signal?.throwIfAborted();
-    let names = (await readdir(this.directory)).filter((name) =>
-      name.endsWith(".json"),
-    );
-    // One-time normalization preserves global FIFO for older hash-only files.
-    // All I/O yields; subsequent cycles read only the selected payload batch.
-    let normalized = false;
-    for (let index = 0; index < names.length; index++) {
-      signal?.throwIfAborted();
-      const name = names[index];
-      if (this.isOrderedName(name)) continue;
-      const path = join(this.directory, name);
-      try {
-        const item = parseQueuedRetain(
-          await readFile(path, { encoding: "utf8", signal }),
-        );
+    const listCandidates = async () =>
+      (await readdir(this.directory)).filter((name) => name.endsWith(".json"));
+    let names = await listCandidates();
+    const legacy = names.filter((name) => !ORDERED_FILENAME.test(name));
+    if (legacy.length) {
+      for (const name of legacy) {
         signal?.throwIfAborted();
-        if (!item) {
-          await rename(path, path + ".corrupt");
-          names[index] = "";
-        } else {
-          const target = this.orderedPath(item);
-          await rename(path, target);
-          names[index] = basename(target);
+        const path = join(this.directory, name);
+        try {
+          const item = parseQueuedRetain(
+            await readFile(path, { encoding: "utf8", signal }),
+          );
+          signal?.throwIfAborted();
+          await rename(path, item ? this.orderedPath(item) : path + ".corrupt");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
-        normalized = true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        names[index] = "";
       }
+      this.syncDirectory();
+      names = await listCandidates();
     }
-    if (normalized) this.syncDirectory();
-    names = names.filter(Boolean).sort();
+    names.sort();
     this.indexFiles(names);
     const items: QueuedRetain[] = [];
     let pending = names.length;
-    const cutoff = this.maxAgeMs < 0 ? -Infinity : Date.now() - this.maxAgeMs;
     for (const name of names) {
       signal?.throwIfAborted();
       if (items.length >= limit) break;
@@ -184,16 +145,7 @@ export class RetainQueue {
         pending--;
       } else {
         this.files.set(this.hash(item.id), path);
-        if (Date.parse(item.createdAt) < cutoff) {
-          try {
-            await unlink(path);
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-          }
-          pending--;
-        } else {
-          items.push(item);
-        }
+        items.push(item);
       }
     }
     return { items: items.sort(compareQueuedRetains), pending };
@@ -202,6 +154,7 @@ export class RetainQueue {
   remove(id: string): void {
     try {
       unlinkSync(this.path(id));
+      this.files.delete(this.hash(id));
       this.syncDirectory();
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -238,9 +191,6 @@ export class RetainQueue {
       this.directory,
       `${String(Date.parse(item.createdAt)).padStart(16, "0")}-${item.createdOrder ?? "0".repeat(30)}-${this.hash(item.id)}.json`,
     );
-  }
-  private isOrderedName(name: string): boolean {
-    return /^\d{16}-\d{30}-[a-f0-9]{64}\.json$/.test(name);
   }
   private indexFiles(names: string[]): void {
     this.files.clear();
@@ -295,10 +245,8 @@ export class RetainQueue {
     } finally {
       closeSync(fd);
     }
-    const hash = this.hash(item.id);
-    const target = this.files.get(hash) ?? this.orderedPath(item);
+    const target = this.files.get(this.hash(item.id)) ?? this.orderedPath(item);
     renameSync(temporary, target);
-    this.files.set(hash, target);
     // Persist the directory entry too, so a committed enqueue survives a crash.
     this.syncDirectory();
   }

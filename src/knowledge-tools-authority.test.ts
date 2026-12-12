@@ -1,6 +1,12 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import type { TurnContextRequest } from "./turn-context-registry.js";
+import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   PluginConfig,
+  PluginHookHandler,
+  MemoryAudience,
   OpenClawPluginApi,
   OpenClawPluginToolContext,
   OpenClawPluginToolFactory,
@@ -40,6 +46,9 @@ function extractFetchUrl(input: unknown): string {
 }
 
 describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
+  let stateDir: string;
+  let promptHook: PluginHookHandler<"before_prompt_build">;
+  let retainHook: PluginHookHandler<"agent_end">;
   let pluginModule: typeof import("./index.js");
   let HindsightClient: typeof import("@vectorize-io/hindsight-client").HindsightClient;
   let registeredDescriptor: RegisteredDescriptor | undefined;
@@ -53,6 +62,8 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
+    stateDir = mkdtempSync(join(tmpdir(), "hindsight-authority-"));
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
     vi.resetModules();
     registeredDescriptor = undefined;
     registeredMeta = undefined;
@@ -66,7 +77,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       if (url.endsWith("/version")) {
         return new Response(
           JSON.stringify({
-            api_version: "0.10.2",
+            api_version: "1.3.1",
             features: { store_document_text: true },
           }),
           {
@@ -101,6 +112,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+    rmSync(stateDir, { recursive: true, force: true });
   });
 
   function registerPluginWithConfig(
@@ -113,7 +125,6 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
         apiKey: "secret-token",
         logging: { level: "off" },
         ...pluginConfig,
-        bank: { granularity: ["user"], ...pluginConfig.bank },
       },
       registerService(svc: unknown) {
         registeredService = svc as {
@@ -125,7 +136,11 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
         registeredDescriptor = factory as unknown as RegisteredDescriptor;
         registeredMeta = meta as { names?: string[]; optional?: boolean };
       },
-      on() {},
+      on(name, handler) {
+        if (name === "before_prompt_build")
+          promptHook = handler as typeof promptHook;
+        if (name === "agent_end") retainHook = handler as typeof retainHook;
+      },
       logger: { info() {}, warn() {}, error() {} },
     };
 
@@ -140,6 +155,181 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     const lastCall = fetchMock.mock.calls.at(-1);
     return extractFetchUrl(lastCall?.[0]);
   }
+
+  const hostKey = "agent:bot:main";
+  const owner: MemoryAudience = { kind: "owner-private", agentId: "bot" };
+  const conversation = (sessionKey: string): MemoryAudience => ({
+    kind: "conversation",
+    agentId: "bot",
+    sessionId: "parent",
+    sessionKey,
+  });
+  const prompt = "Remember the Tuesday meeting.";
+  const messages = [{ role: "user", content: prompt }];
+  async function prepareContributor(authority: Partial<TurnContextRequest>) {
+    const { getOrCreateTurnContextRegistry } =
+      await import("./turn-context-registry.js");
+    const contributor = getOrCreateTurnContextRegistry()
+      .list()
+      .find((c) => c.id === "hindsight-memory")!;
+    return contributor.prepareTurnContext({
+      assemblyId: "assembly",
+      sessionId: "active",
+      prompt,
+      messages: [],
+      signal: new AbortController().signal,
+      budgetMs: 1000,
+      ...authority,
+    });
+  }
+  it.each([
+    [owner, undefined, "bot"],
+    [
+      conversation(hostKey),
+      undefined,
+      "bot::conversation%3Aagent%3Abot%3Amain",
+    ],
+    [
+      conversation("agent:bot:discord:group:room"),
+      undefined,
+      "bot::discord%3Agroup%3Aroom",
+    ],
+    [undefined, "team", "team"],
+  ] as const)(
+    "uses the same authorized bank for tools, both recall entry points and the retain outbox (%j, %s)",
+    async (memoryAudience, mappedBank, expected) => {
+      const descriptor = registerPluginWithConfig({
+        bank: { agentMap: mappedBank ? { bot: mappedBank } : {} },
+        recall: { turnContextMode: "auto" },
+      });
+      const ctx = {
+        agentId: "bot",
+        sessionKey: hostKey,
+        sessionId: "active",
+        memoryAudience,
+        assertInvocationCurrent() {},
+      };
+      const tools = descriptor.create(ctx);
+      await tools
+        .find((t) => t.name === "memory_recall")!
+        .execute("manual", { query: prompt });
+      expect(lastFetchUrl()).toContain(
+        `/banks/${encodeURIComponent(expected)}/memories/recall`,
+      );
+      const recall = vi
+        .spyOn(HindsightClient.prototype, "recall")
+        .mockResolvedValue({ results: [] });
+      await promptHook({ prompt, messages }, ctx);
+      await prepareContributor({ run: { ...ctx, capturedAtMs: 0 } });
+      await prepareContributor({
+        agentId: ctx.agentId,
+        sessionKey: ctx.sessionKey,
+        memoryAudience,
+      });
+      expect(recall.mock.calls.map(([bank]) => bank)).toEqual([
+        expected,
+        expected,
+        expected,
+      ]);
+      await retainHook({ messages, success: true }, ctx);
+      const { RetainQueue } = await import("./retain-queue.js");
+      const { defaultRetainQueuePath } = await import("./outbox.js");
+      expect(new RetainQueue(defaultRetainQueuePath()).peek()).toMatchObject([
+        { bankId: expected },
+      ]);
+    },
+  );
+  it.each([
+    [undefined, undefined],
+    [{ kind: "owner-private", agentId: "other" }, undefined],
+    [{ kind: "conversation", agentId: "bot", sessionKey: hostKey }, undefined],
+    [{ kind: "owner-private", agentId: "other" }, "team"],
+  ] as const)(
+    "skips all automatic I/O for an unauthorized session (%j, %s)",
+    async (memoryAudience, mappedBank) => {
+      registerPluginWithConfig({
+        bank: { agentMap: mappedBank ? { bot: mappedBank } : {} },
+        recall: { turnContextMode: "auto" },
+      });
+      const ctx = {
+        agentId: "bot",
+        sessionKey: hostKey,
+        sessionId: "active",
+        memoryAudience: memoryAudience as MemoryAudience,
+      };
+      expect(await promptHook({ prompt, messages }, ctx)).toBeUndefined();
+      expect(
+        await prepareContributor({ run: { ...ctx, capturedAtMs: 0 } }),
+      ).toBeNull();
+      await retainHook({ messages, success: true }, ctx);
+      expect(fetchMock).not.toHaveBeenCalled();
+      const { defaultRetainQueuePath } = await import("./outbox.js");
+      expect(existsSync(defaultRetainQueuePath())).toBe(false);
+    },
+  );
+
+  it.each([undefined, "", "previous"])(
+    "requires a matching captured session incarnation before inheriting its audience (sessionId=%s)",
+    async (sessionId) => {
+      registerPluginWithConfig({ recall: { turnContextMode: "auto" } });
+      const assertMemoryAudienceCurrent = vi.fn();
+      const result = await prepareContributor({
+        agentId: "bot",
+        sessionKey: hostKey,
+        run: {
+          agentId: "bot",
+          sessionKey: hostKey,
+          sessionId,
+          memoryAudience: owner,
+          assertMemoryAudienceCurrent,
+          capturedAtMs: 0,
+        },
+      });
+      expect(result).toBeNull();
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(assertMemoryAudienceCurrent).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["auto", "context-engine"] as const)(
+    "hands off a v1 missing-audience skip only in auto mode (%s)",
+    async (mode) => {
+      registerPluginWithConfig({ recall: { turnContextMode: mode } });
+      const { getOrCreateTurnContextRegistry, hashTurnPrompt } =
+        await import("./turn-context-registry.js");
+      const registry = getOrCreateTurnContextRegistry();
+      const sessionId = "v1-legacy-" + mode;
+      const ctx = { agentId: "bot", sessionKey: hostKey, sessionId };
+      try {
+        expect(await prepareContributor(ctx)).toBeNull();
+        registry.markAttempted({
+          contributorId: "hindsight-memory",
+          sessionId,
+          record: {
+            assemblyId: "assembly",
+            status: "skipped",
+            promptHash: hashTurnPrompt(prompt),
+            attemptedAtMs: Date.now(),
+          },
+        });
+        expect(await promptHook({ prompt, messages }, ctx)).toBeUndefined();
+        expect(fetchMock).not.toHaveBeenCalled();
+        const hookCtx = { ...ctx, memoryAudience: owner };
+        const result = await promptHook({ prompt, messages }, hookCtx);
+        if (mode === "auto")
+          expect(result?.prependContext).toContain("verified-fact");
+        else expect(result).toBeUndefined();
+        expect(await promptHook({ prompt, messages }, hookCtx)).toBeUndefined();
+        expect(
+          fetchMock.mock.calls.filter(([url]) =>
+            extractFetchUrl(url).includes("/memories/recall"),
+          ),
+        ).toHaveLength(mode === "auto" ? 1 : 0);
+      } finally {
+        registry.clearAttempts({ sessionId });
+      }
+    },
+  );
 
   it("registers V2 tool descriptor ({ contextVersion: 2, create }) and allows metadata-only catalog creation", () => {
     const descriptor = registerPluginWithConfig();
@@ -177,14 +367,13 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     vi.stubEnv("HINDSIGHT_API_URL", " ");
     const descriptor = registerPluginWithConfig({
       baseUrl: " ",
-      bank: { dynamic: false },
     });
-    const tools = descriptor.create({ assertInvocationCurrent() {} });
+    const tools = descriptor.create({
+      agentId: "main",
+      assertInvocationCurrent() {},
+    });
     expect(tools.map((t) => t.name)).toEqual(registeredMeta?.names);
     const message = /baseUrl or set HINDSIGHT_API_URL/;
-    await expect(
-      (globalThis as any).__hindsightClient.waitForReady(),
-    ).rejects.toThrow(message);
     await expect(registeredService!.start!({})).rejects.toThrow(message);
     for (const tool of tools)
       await expect(tool.execute("missing", {})).rejects.toThrow(message);
@@ -199,7 +388,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
 
   it("reads an exact cited unit in the authorized bank and rejects ambiguous inputs", async () => {
     const descriptor = registerPluginWithConfig({
-      bank: { dynamic: false, id: "readback" },
+      bank: { agentMap: { main: "readback" } },
     });
     const recall = descriptor
       .create({
@@ -415,9 +604,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
   });
 
   it("routes valid owner-private, conversation, and conversation-subagent audiences across all 4 knowledge tools", async () => {
-    const descriptor = registerPluginWithConfig({
-      bank: { granularity: ["agent", "user"] },
-    });
+    const descriptor = registerPluginWithConfig({});
 
     // 1. owner-private audience
     const ownerTools = descriptor.create({
@@ -431,7 +618,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       assertMemoryAudienceCurrent() {},
     });
 
-    const expectedOwnerEncoded = encodeURIComponent("main::agent-user%3Amain");
+    const expectedOwnerEncoded = encodeURIComponent("main");
 
     await ownerTools
       .find((t) => t.name === "memory_recall")!
@@ -462,7 +649,9 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       assertMemoryAudienceCurrent() {},
     });
 
-    const expectedSubagentEncoded = encodeURIComponent("main::554433");
+    const expectedSubagentEncoded = encodeURIComponent(
+      "main::telegram%3Adirect%3A554433",
+    );
 
     await subagentTools
       .find((t) => t.name === "memory_store")!
@@ -482,7 +671,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     );
   });
 
-  it("blocks session dynamic bank routing when memoryAudience is absent, while allowing static bank, agentBankMap, and valid non-session calls", async () => {
+  it("blocks session dynamic bank routing when memoryAudience is absent, while allowing agentBankMap, and valid non-session calls", async () => {
     // 1. Dynamic session turn missing memoryAudience -> rejected with zero SDK/HTTP calls
     const dynamicDescriptor = registerPluginWithConfig({
       bank: { agentMap: { mapped_agent: "explicit-team-bank" } },
@@ -529,25 +718,7 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
     await nonSessionTools
       .find((t) => t.name === "memory_recall")!
       .execute("non-session-1", { query: "operator notes" });
-    expect(lastFetchUrl()).toContain(
-      "/v1/default/banks/cli-operator-7/memories/recall",
-    );
-
-    // 4. Deliberate static bank policy (dynamicBankId: false) -> allowed without memoryAudience
-    const staticDescriptor = registerPluginWithConfig({
-      bank: { dynamic: false, id: "org-static" },
-    });
-    const staticTools = staticDescriptor.create({
-      agentId: "main",
-      sessionKey: "agent:main:heartbeat:check",
-      assertInvocationCurrent() {},
-    });
-    await staticTools
-      .find((t) => t.name === "memory_recall")!
-      .execute("static-1", { query: "org handbook" });
-    expect(lastFetchUrl()).toContain(
-      "/v1/default/banks/org-static/memories/recall",
-    );
+    expect(lastFetchUrl()).toContain("/v1/default/banks/main/memories/recall");
   });
 
   it.each(["invocation", "audience"] as const)(

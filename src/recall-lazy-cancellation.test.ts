@@ -41,13 +41,14 @@ beforeEach(async () => {
   Client = (await import("@vectorize-io/hindsight-client")).HindsightClient;
   const plugin = (await import("./index.js")).default;
   directory = mkdtempSync(join(tmpdir(), "hindsight-recall-lazy-"));
+  vi.stubEnv("OPENCLAW_STATE_DIR", directory);
   vi.stubGlobal(
     "fetch",
     vi.fn(
       async () =>
         new Response(
           JSON.stringify({
-            api_version: "0.10.0",
+            api_version: "1.3.1",
             features: { store_document_text: true },
           }),
           { headers: { "Content-Type": "application/json" } },
@@ -58,10 +59,9 @@ beforeEach(async () => {
     config: {},
     pluginConfig: {
       baseUrl: "http://localhost:8888",
-      bank: { id: "test-bank", dynamic: false },
+      bank: { agentMap: { main: "test-bank" } },
       retain: {
         skipSessions: ["**"],
-        queue: { path: join(directory, "queue.jsonl") },
       },
       recall: { timeoutMs: 1000 },
       logging: { level: "error" },
@@ -79,6 +79,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await service.stop();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   rmSync(directory, { recursive: true, force: true });
 });

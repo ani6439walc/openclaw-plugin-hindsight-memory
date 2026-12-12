@@ -13,7 +13,6 @@ let directory: string;
 let queuePath: string;
 let service: OpenClawPluginService;
 let hook: PluginHookHandler<"agent_end">;
-let flush: typeof import("./index.js").flushRetainQueue;
 let Client: typeof import("@vectorize-io/hindsight-client").HindsightClient;
 const ctx = {
   agentId: "main",
@@ -36,17 +35,22 @@ const event = {
 beforeEach(async () => {
   vi.resetModules();
   directory = mkdtempSync(join(tmpdir(), "hindsight-lazy-retain-"));
-  queuePath = join(directory, "retains.jsonl");
+  vi.stubEnv("OPENCLAW_STATE_DIR", directory);
+  queuePath = join(
+    directory,
+    "plugins",
+    "hindsight-memory",
+    "retain-queue.jsonl.d",
+  );
   Client = (await import("@vectorize-io/hindsight-client")).HindsightClient;
   const module = await import("./index.js");
-  flush = module.flushRetainQueue;
   vi.stubGlobal(
     "fetch",
     vi.fn(
       async () =>
         new Response(
           JSON.stringify({
-            api_version: "0.10.2",
+            api_version: "1.3.1",
             features: { store_document_text: true },
           }),
           { headers: { "Content-Type": "application/json" } },
@@ -57,8 +61,8 @@ beforeEach(async () => {
     config: {},
     pluginConfig: {
       baseUrl: "http://localhost:8888",
-      bank: { agentMap: { main: "test-bank" }, dynamic: true },
-      retain: { everyNTurns: 1, queue: { path: queuePath } },
+      bank: { agentMap: { main: "test-bank" } },
+      retain: { everyNTurns: 1 },
       logging: { level: "off" },
     },
     registerService: (registered) => {
@@ -74,6 +78,7 @@ afterEach(async () => {
   await service.stop();
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   rmSync(directory, { recursive: true, force: true });
 });
@@ -83,7 +88,7 @@ it("persists a Discord turn without services or a reachable API", async () => {
     .mockResolvedValue({} as never);
   vi.mocked(fetch).mockRejectedValue(new Error("API unavailable"));
   await hook(event, ctx);
-  const rows = new RetainQueue({ filePath: queuePath }).peek();
+  const rows = new RetainQueue(queuePath).peek();
   expect(rows).toHaveLength(1);
   expect(rows[0]).toEqual(
     expect.objectContaining({
@@ -99,17 +104,19 @@ it("persists a Discord turn without services or a reachable API", async () => {
 it("does not revive retention after service stop", async () => {
   await service.stop();
   await hook(event, ctx);
-  expect(new RetainQueue({ filePath: queuePath }).size()).toBe(0);
+  expect(new RetainQueue(queuePath).size()).toBe(0);
 });
 it("delivers a scoped producer's persisted turn from the service with the same operation id", async () => {
   const send = vi
     .spyOn(Client.prototype, "retain")
     .mockResolvedValue({} as never);
   await hook(event, ctx);
-  const queue = new RetainQueue({ filePath: queuePath });
+  const queue = new RetainQueue(queuePath);
   const item = queue.peek()[0];
+  vi.useFakeTimers();
   await service.start();
-  await flush();
+  await vi.advanceTimersByTimeAsync(60_000);
+  await vi.waitFor(() => expect(queue.size()).toBe(0));
   expect(send).toHaveBeenCalledWith(
     "test-bank",
     item.content,
@@ -128,7 +135,7 @@ it("retains the persisted turn when service initialization fails", async () => {
   const failed = expect(service.start()).rejects.toThrow();
   await vi.advanceTimersByTimeAsync(10_000);
   await failed;
-  expect(new RetainQueue({ filePath: queuePath }).size()).toBe(1);
+  expect(new RetainQueue(queuePath).size()).toBe(1);
 });
 
 it("skips retention when inputProvenance indicates a subagent or inter-session event", async () => {
@@ -140,7 +147,7 @@ it("skips retention when inputProvenance indicates a subagent or inter-session e
       sourceTool: "subagent_settle",
     },
   });
-  expect(new RetainQueue({ filePath: queuePath }).size()).toBe(0);
+  expect(new RetainQueue(queuePath).size()).toBe(0);
 });
 
 it("skips retention for unclassified settlement text in default JSON mode", async () => {
@@ -161,7 +168,7 @@ it("skips retention for unclassified settlement text in default JSON mode", asyn
     },
     ctx,
   );
-  expect(new RetainQueue({ filePath: queuePath }).size()).toBe(0);
+  expect(new RetainQueue(queuePath).size()).toBe(0);
 });
 
 it("omits provenance-skipped internal turns from subsequent chunked-retain windows while preserving normal turns", async () => {
@@ -171,8 +178,8 @@ it("omits provenance-skipped internal turns from subsequent chunked-retain windo
     config: {},
     pluginConfig: {
       baseUrl: "http://localhost:8888",
-      bank: { agentMap: { main: "test-bank" }, dynamic: true },
-      retain: { everyNTurns: 2, overlapTurns: 0, queue: { path: queuePath } },
+      bank: { agentMap: { main: "test-bank" } },
+      retain: { everyNTurns: 2, overlapTurns: 0 },
       logging: { level: "off" },
     },
     on: (event, handler) => {
@@ -196,7 +203,7 @@ it("omits provenance-skipped internal turns from subsequent chunked-retain windo
     },
     chunkedCtx,
   );
-  expect(new RetainQueue({ filePath: queuePath }).size()).toBe(0);
+  expect(new RetainQueue(queuePath).size()).toBe(0);
 
   // Turn 2: internal subagent completion
   await chunkedHook!(
@@ -227,7 +234,7 @@ it("omits provenance-skipped internal turns from subsequent chunked-retain windo
       },
     },
   );
-  expect(new RetainQueue({ filePath: queuePath }).size()).toBe(0);
+  expect(new RetainQueue(queuePath).size()).toBe(0);
 
   // Turn 3: normal user (second genuine turn, triggers chunked retain)
   await chunkedHook!(
@@ -249,9 +256,10 @@ it("omits provenance-skipped internal turns from subsequent chunked-retain windo
     chunkedCtx,
   );
 
-  const queue = new RetainQueue({ filePath: queuePath });
+  const queue = new RetainQueue(queuePath);
   expect(queue.size()).toBe(1);
   const item = queue.peek()[0];
+  vi.useFakeTimers();
   expect(item.content).toContain("Turn 1 normal prompt");
   expect(item.content).toContain("Turn 3 normal prompt");
   expect(item.content).not.toContain("Subagent Context");
@@ -277,9 +285,10 @@ it("retains genuine user text that carries a protected runtime context block and
     ctx,
   );
 
-  const queue = new RetainQueue({ filePath: queuePath });
+  const queue = new RetainQueue(queuePath);
   expect(queue.size()).toBe(1);
   const item = queue.peek()[0];
+  vi.useFakeTimers();
   expect(item.content).toContain("Remember that I prefer PostgreSQL.");
   expect(item.content).toContain("Understood, PostgreSQL preference noted.");
   expect(item.content).not.toContain("BEGIN_OPENCLAW_INTERNAL_CONTEXT");
@@ -313,9 +322,10 @@ it("retains genuine user text across adjacent text blocks in default JSON mode a
     ctx,
   );
 
-  const queue = new RetainQueue({ filePath: queuePath });
+  const queue = new RetainQueue(queuePath);
   expect(queue.size()).toBe(1);
   const item = queue.peek()[0];
+  vi.useFakeTimers();
   expect(item.content).toContain("Remember PostgreSQL.");
   expect(item.content).toContain("Use UTC timestamps.");
   expect(item.content).toContain("Understood, PostgreSQL and UTC timestamps.");
@@ -348,7 +358,7 @@ it("queues no retain for one-block context-only array in agent_end path", async 
     ctx,
   );
 
-  const queue = new RetainQueue({ filePath: queuePath });
+  const queue = new RetainQueue(queuePath);
   expect(queue.size()).toBe(0);
 });
 
@@ -379,6 +389,6 @@ it("queues no retain for split-block context-only array in agent_end path", asyn
     ctx,
   );
 
-  const queue = new RetainQueue({ filePath: queuePath });
+  const queue = new RetainQueue(queuePath);
   expect(queue.size()).toBe(0);
 });

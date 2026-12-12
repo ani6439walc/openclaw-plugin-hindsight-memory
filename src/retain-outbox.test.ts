@@ -1,3 +1,4 @@
+import { flushRetainQueue } from "./outbox.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   existsSync,
@@ -11,7 +12,7 @@ import {
 import { tmpdir } from "os";
 import { join } from "path";
 import type { HindsightClient } from "@vectorize-io/hindsight-client";
-import { flushRetainQueue } from "./index.js";
+
 import { RetainQueue } from "./retain-queue.js";
 
 vi.mock("fs/promises", async (importOriginal) => {
@@ -29,7 +30,7 @@ function makeQueuePath(): string {
 }
 
 function itemFilePath(filePath: string, id: string): string {
-  const directory = `${filePath}.d`;
+  const directory = filePath;
   const name = readdirSync(directory).find((candidate) => {
     return (
       JSON.parse(readFileSync(join(directory, candidate), "utf8")).id === id
@@ -55,7 +56,7 @@ afterEach(() => {
 describe("persistent retain outbox", () => {
   it("publishes complete private item files and recovers them in a new instance", () => {
     const filePath = makeQueuePath();
-    const queue = new RetainQueue({ filePath });
+    const queue = new RetainQueue(filePath);
     const id = queue.enqueue("bank-1", {
       content: "private conversation",
       documentId: "session-1",
@@ -67,8 +68,8 @@ describe("persistent retain outbox", () => {
     expect(id).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
     );
-    expect(readdirSync(`${filePath}.d`)).toHaveLength(1);
-    expect(readdirSync(`${filePath}.d`)[0]).toMatch(/\.json$/);
+    expect(readdirSync(filePath)).toHaveLength(1);
+    expect(readdirSync(filePath)[0]).toMatch(/\.json$/);
     const itemPath = itemFilePath(filePath, id);
     expectPrivateFile(itemPath);
     expect(JSON.parse(readFileSync(itemPath, "utf8"))).toMatchObject({
@@ -81,7 +82,7 @@ describe("persistent retain outbox", () => {
       metadata: { turn: 1 },
     });
 
-    const recovered = new RetainQueue({ filePath });
+    const recovered = new RetainQueue(filePath);
     expect(recovered.size()).toBe(1);
     expect(recovered.peek()[0]).toMatchObject({
       id,
@@ -91,8 +92,8 @@ describe("persistent retain outbox", () => {
 
   it("makes independent producers observe additions and removals without overwriting another item", () => {
     const filePath = makeQueuePath();
-    const producer = new RetainQueue({ filePath });
-    const consumer = new RetainQueue({ filePath });
+    const producer = new RetainQueue(filePath);
+    const consumer = new RetainQueue(filePath);
     const first = producer.enqueue("bank-1", { content: "first" });
     expect(consumer.size()).toBe(1);
     const second = consumer.enqueue("bank-2", { content: "second" });
@@ -111,8 +112,8 @@ describe("persistent retain outbox", () => {
 
   it("preserves an item enqueued while a flush awaits an acknowledgement", async () => {
     const filePath = makeQueuePath();
-    const consumer = new RetainQueue({ filePath });
-    const producer = new RetainQueue({ filePath });
+    const consumer = new RetainQueue(filePath);
+    const producer = new RetainQueue(filePath);
     const deliveredId = producer.enqueue("bank-1", {
       content: "already sending",
     });
@@ -128,8 +129,8 @@ describe("persistent retain outbox", () => {
 
     const flushing = flushRetainQueue(
       consumer,
-      { retain } as unknown as HindsightClient,
-      "supported",
+      async () => ({ retain }) as unknown as HindsightClient,
+      new AbortController().signal,
     );
     await vi.waitFor(() => expect(retain).toHaveBeenCalledTimes(1));
     const pendingId = producer.enqueue("bank-2", {
@@ -143,13 +144,13 @@ describe("persistent retain outbox", () => {
     ]);
     expect(consumer.size()).toBe(1);
     expect(existsSync(deliveredPath)).toBe(false);
-    expect(new RetainQueue({ filePath }).peek()[0].id).toBe(pendingId);
+    expect(new RetainQueue(filePath).peek()[0].id).toBe(pendingId);
   });
 
   it("persists the replay identity without changing other producer items", () => {
     const filePath = makeQueuePath();
-    const consumer = new RetainQueue({ filePath });
-    const producer = new RetainQueue({ filePath });
+    const consumer = new RetainQueue(filePath);
+    const producer = new RetainQueue(filePath);
     const first = consumer.enqueue("bank-1", { content: "needs identity" });
     const second = producer.enqueue("bank-2", {
       content: "another producer",
@@ -157,7 +158,7 @@ describe("persistent retain outbox", () => {
     });
 
     expect(consumer.ensureOperationId(first, "initial-id")).toBe("initial-id");
-    const recovered = new RetainQueue({ filePath });
+    const recovered = new RetainQueue(filePath);
     expect(recovered.ensureOperationId(first, "replacement-id")).toBe(
       "initial-id",
     );
@@ -168,36 +169,9 @@ describe("persistent retain outbox", () => {
     expectPrivateFile(itemFilePath(filePath, first));
   });
 
-  it("migrates legacy JSONL once and preserves malformed rows in the archive", () => {
-    const filePath = makeQueuePath();
-    const legacy = {
-      id: "legacy-1",
-      bankId: "bank-1",
-      content: "old queued conversation",
-      documentId: "conversation",
-      metadata: {},
-      operationId: "legacy-operation",
-      createdAt: "2026-08-01T00:00:00.000Z",
-    };
-    const original = `${JSON.stringify(legacy)}\nnot-json\n`;
-    writeFileSync(filePath, original, { mode: 0o600 });
-
-    const migrated = new RetainQueue({ filePath });
-    expect(migrated.peek()).toEqual([legacy]);
-    expect(existsSync(filePath)).toBe(false);
-    expect(readFileSync(`${filePath}.migrated`, "utf8")).toBe(original);
-    expectPrivateFile(`${filePath}.migrated`);
-    expect(readdirSync(`${filePath}.d`)).toHaveLength(1);
-    expectPrivateFile(join(`${filePath}.d`, readdirSync(`${filePath}.d`)[0]));
-
-    migrated.remove(legacy.id);
-    const recovered = new RetainQueue({ filePath });
-    expect(recovered.size()).toBe(0);
-    expect(readFileSync(`${filePath}.migrated`, "utf8")).toBe(original);
-  });
   it("preserves invalid item files without blocking delivery of valid items", async () => {
     const filePath = makeQueuePath();
-    const queue = new RetainQueue({ filePath });
+    const queue = new RetainQueue(filePath);
     writeFileSync(
       join(queue.directory, "invalid.json"),
       JSON.stringify({ id: "broken", bankId: "bank", content: "missing date" }),
@@ -206,8 +180,8 @@ describe("persistent retain outbox", () => {
     const retain = vi.fn().mockResolvedValue({});
     await flushRetainQueue(
       queue,
-      { retain } as unknown as HindsightClient,
-      "supported",
+      async () => ({ retain }) as unknown as HindsightClient,
+      new AbortController().signal,
     );
     expect(retain).toHaveBeenCalledTimes(1);
     expect(queue.size()).toBe(0);
@@ -222,8 +196,8 @@ describe("persistent retain outbox", () => {
 
   it("prevents another worker from sending the same item while acknowledgement is pending", async () => {
     const filePath = makeQueuePath();
-    const first = new RetainQueue({ filePath });
-    const second = new RetainQueue({ filePath });
+    const first = new RetainQueue(filePath);
+    const second = new RetainQueue(filePath);
     first.enqueue("bank-1", { content: "send once" });
     let release!: () => void;
     const acknowledgement = new Promise<void>((resolve) => {
@@ -234,10 +208,18 @@ describe("persistent retain outbox", () => {
       return {};
     });
     const client = { retain } as unknown as HindsightClient;
-    const pending = flushRetainQueue(first, client, "supported");
+    const pending = flushRetainQueue(
+      first,
+      async () => client,
+      new AbortController().signal,
+    );
     try {
       await vi.waitFor(() => expect(retain).toHaveBeenCalledTimes(1));
-      await flushRetainQueue(second, client, "supported");
+      await flushRetainQueue(
+        second,
+        async () => client,
+        new AbortController().signal,
+      );
       expect(retain).toHaveBeenCalledTimes(1);
     } finally {
       release();
@@ -246,7 +228,7 @@ describe("persistent retain outbox", () => {
     expect(first.size()).toBe(0);
   });
   it("reads only one batch of payloads from a multi-batch backlog", async () => {
-    const queue = new RetainQueue({ filePath: makeQueuePath() });
+    const queue = new RetainQueue(makeQueuePath());
     // Four batches expose eager reads without excessive durable fixture writes.
     const backlogSize = 200;
     for (let index = 0; index < backlogSize; index++) {
@@ -259,8 +241,8 @@ describe("persistent retain outbox", () => {
     const retain = vi.fn().mockResolvedValue({});
     await flushRetainQueue(
       queue,
-      { retain } as unknown as HindsightClient,
-      "supported",
+      async () => ({ retain }) as unknown as HindsightClient,
+      new AbortController().signal,
     );
     expect(retain).toHaveBeenCalledTimes(50);
     expect(readFile).toHaveBeenCalledTimes(50);
@@ -270,7 +252,7 @@ describe("persistent retain outbox", () => {
   }, 30_000);
 
   it("skips a snapshot item removed before operation identity assignment", async () => {
-    const queue = new RetainQueue({ filePath: makeQueuePath() });
+    const queue = new RetainQueue(makeQueuePath());
     queue.enqueue("bank-1", { content: "removed externally" });
     queue.enqueue("bank-1", { content: "deliver this" });
     const original = queue.ensureOperationId.bind(queue);
@@ -283,8 +265,8 @@ describe("persistent retain outbox", () => {
     const retain = vi.fn().mockResolvedValue({});
     await flushRetainQueue(
       queue,
-      { retain } as unknown as HindsightClient,
-      "supported",
+      async () => ({ retain }) as unknown as HindsightClient,
+      new AbortController().signal,
     );
     expect(retain).toHaveBeenCalledTimes(1);
     expect(retain.mock.calls[0][1]).toBe("deliver this");
@@ -292,7 +274,7 @@ describe("persistent retain outbox", () => {
   });
   it("reads existing hash-only outbox files and checkpoints their identities", async () => {
     const filePath = makeQueuePath();
-    const queue = new RetainQueue({ filePath });
+    const queue = new RetainQueue(filePath);
     const id = queue.enqueue("bank-1", {
       content: "from the earlier outbox format",
     });
@@ -300,50 +282,15 @@ describe("persistent retain outbox", () => {
     const hash = /([a-f0-9]{64}\.json)$/.exec(path)![1];
     const { renameSync } = await import("fs");
     renameSync(path, join(queue.directory, hash));
-    const recovered = new RetainQueue({ filePath });
+    const recovered = new RetainQueue(filePath);
     const retain = vi.fn().mockResolvedValue({});
     await flushRetainQueue(
       recovered,
-      { retain } as unknown as HindsightClient,
-      "supported",
+      async () => ({ retain }) as unknown as HindsightClient,
+      new AbortController().signal,
     );
     expect(retain).toHaveBeenCalledTimes(1);
     expect(retain.mock.calls[0][2].operationId).toEqual(expect.any(String));
     expect(recovered.size()).toBe(0);
-  });
-
-  it("expires old items in the asynchronous batch without dropping fresh entries", async () => {
-    const filePath = makeQueuePath();
-    const queue = new RetainQueue({ filePath, maxAgeMs: 60_000 });
-    const stale = queue.enqueue("bank-1", { content: "expired" });
-    const stalePath = itemFilePath(filePath, stale);
-    const item = JSON.parse(readFileSync(stalePath, "utf8"));
-    item.createdAt = "2020-01-01T00:00:00.000Z";
-    writeFileSync(stalePath, JSON.stringify(item));
-    queue.enqueue("bank-1", { content: "fresh" });
-    const batch = await queue.batch();
-    expect(batch.pending).toBe(1);
-    expect(batch.items.map((item) => item.content)).toEqual(["fresh"]);
-    expect(existsSync(stalePath)).toBe(false);
-  });
-  it("normalizes more than one batch of old filenames before choosing the oldest items", async () => {
-    const filePath = makeQueuePath();
-    const queue = new RetainQueue({ filePath });
-    const { renameSync } = await import("fs");
-    for (let index = 0; index < 51; index++) {
-      const id = queue.enqueue("bank-1", { content: `old ${index}` });
-      const path = itemFilePath(filePath, id);
-      const item = JSON.parse(readFileSync(path, "utf8"));
-      item.createdAt = new Date(
-        Date.UTC(2020, 0, 1, 0, 0, index),
-      ).toISOString();
-      writeFileSync(path, JSON.stringify(item));
-      const hash = /([a-f0-9]{64}\.json)$/.exec(path)![1];
-      renameSync(path, join(queue.directory, hash));
-    }
-    const recovered = new RetainQueue({ filePath });
-    expect((await recovered.batch()).items.map((item) => item.content)).toEqual(
-      Array.from({ length: 50 }, (_, index) => `old ${index}`),
-    );
   });
 });

@@ -1,13 +1,11 @@
+import { REGISTERED_KNOWLEDGE_TOOL_NAMES } from "./knowledge-tools.js";
+import { getPluginConfig } from "./config.js";
+import { detectExternalApi } from "./client.js";
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "fs";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 import { createJsonSchemaValidatorProvider } from "openclaw/plugin-sdk/json-schema-validator";
-import {
-  detectExternalApi,
-  getPluginConfig,
-  REGISTERED_KNOWLEDGE_TOOL_NAMES,
-} from "./index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const manifestPath = resolve(__dirname, "..", "openclaw.plugin.json");
@@ -125,6 +123,20 @@ describe("plugin manifest and runtime config", () => {
   });
 
   it.each([
+    { bank: { granularity: ["agent"] } },
+    { bank: { dynamic: false } },
+    { bank: { id: "x" } },
+    { recall: { roles: ["user"] } },
+    { recall: { preamble: "text" } },
+    { recall: { preferObservations: true } },
+    { retain: { toolCalls: true } },
+    { retain: { roles: ["user"] } },
+    { retain: { tags: [] } },
+    { retain: { source: "x" } },
+    { retain: { context: "x" } },
+    { retain: { queue: {} } },
+    { logging: { summaryIntervalMs: 0 } },
+    { logging: { perfTiming: false } },
     { bank: { unknown: 1 } },
     { bank: { agentMap: { other: 42 } } },
     { recall: { unknown: true } },
@@ -183,12 +195,11 @@ describe("plugin manifest and runtime config", () => {
     const pluginConfig = {
       baseUrl: "https://hindsight.test",
       apiKey: { source: "env", provider: "default", id: "HINDSIGHT_API_TOKEN" },
-      bank: { dynamic: false, id: "shared", agentMap: { research: "team" } },
+      bank: { defaultId: "shared", agentMap: { research: "team" } },
       recall: {
         skipSessions: ["**:cron:**"],
         topK: 3,
         turnContextMode: "auto",
-        preferObservations: true,
         minScores: { final: null },
         decision: {
           enabled: true,
@@ -200,10 +211,8 @@ describe("plugin manifest and runtime config", () => {
       },
       retain: {
         skipSessions: ["**:subagent:**"],
-        toolCalls: false,
-        queue: { path: "queue.jsonl", maxAgeMs: 4000, flushIntervalMs: 700 },
       },
-      logging: { level: "debug", summaryIntervalMs: 250, perfTiming: true },
+      logging: { level: "debug" },
     };
     expect(validator.check(pluginConfig)).toBe(true);
     expect(getPluginConfig({ pluginConfig })).toMatchObject(pluginConfig);

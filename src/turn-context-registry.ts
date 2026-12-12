@@ -1,3 +1,4 @@
+import type { PluginHookAgentContext } from "./types.js";
 import { createHash } from "node:crypto";
 import type { AgentMessage } from "openclaw/plugin-sdk/agent-harness-runtime";
 
@@ -5,13 +6,13 @@ export const TURN_CONTEXT_REGISTRY_SYMBOL = Symbol.for(
   "openclaw.turnContextContributors.v1",
 );
 
-/**
- * Subset of PluginHookAgentContext reliably delivered by OpenClaw 2026.12.1's
- * before_model_resolve (buildModelResolveContext + identity). Note: inputProvenance,
- * memoryAudience, assertMemoryAudienceCurrent, sandboxed, and trace are NOT
- * populated by buildModelResolveContext on gateway paths and remain optional.
- */
-export interface TurnContextRunMetadata {
+/** Only host-prepared requests or captured hook contexts may supply an audience. */
+type TurnAudience = Pick<
+  PluginHookAgentContext,
+  "memoryAudience" | "assertMemoryAudienceCurrent"
+>;
+
+export interface TurnContextRunMetadata extends TurnAudience {
   runId?: string;
   jobId?: string;
   agentId?: string;
@@ -28,7 +29,7 @@ export interface TurnContextRunMetadata {
   capturedAtMs: number;
 }
 
-export interface TurnContextRequest {
+export interface TurnContextRequest extends TurnAudience {
   /** Monotonic per-assemble invocation ID for logging and correlation. */
   assemblyId: string;
   sessionId: string;

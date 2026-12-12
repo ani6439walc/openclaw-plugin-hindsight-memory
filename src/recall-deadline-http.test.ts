@@ -47,6 +47,7 @@ function json(response: ServerResponse, body: unknown, status = 200) {
 
 beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), "hindsight-recall-http-"));
+  vi.stubEnv("OPENCLAW_STATE_DIR", directory);
   requests = 0;
   respond = (response) => json(response, memory);
   server = createServer(async (request, response) => {
@@ -59,7 +60,7 @@ beforeEach(async () => {
       respond(response);
     } else {
       json(response, {
-        api_version: "0.10.0",
+        api_version: "1.3.1",
         features: { store_document_text: true },
       });
     }
@@ -80,10 +81,9 @@ beforeEach(async () => {
     config: {},
     pluginConfig: {
       baseUrl: baseUrl,
-      bank: { id: "test-bank", dynamic: false },
+      bank: { agentMap: { main: "test-bank" } },
       retain: {
         skipSessions: ["**"],
-        queue: { path: join(directory, "queue.jsonl") },
       },
       recall: { timeoutMs: 1000 },
       logging: { level: "error" },
@@ -106,6 +106,7 @@ afterEach(async () => {
     server.close((error) => (error ? reject(error) : resolve())),
   );
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   rmSync(directory, { recursive: true, force: true });
 });
