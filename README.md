@@ -17,7 +17,7 @@ alongside it. This README does not assume the fork is published to npm.
 ## Quick Start
 
 Requires OpenClaw `2026.12.10`, Node.js `>=24.16.0 <25 || >=26.1.0`,
-and `pnpm@12.8.1` (matching `package.json`).
+and `pnpm@12.15.0` (matching `package.json`).
 
 Build and check the package:
 
