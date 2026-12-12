@@ -19,7 +19,7 @@ describe("package hygiene", () => {
     ]);
     expect(manifest.openclaw.extensions).toEqual(["./dist/index.js"]);
     expect(manifest.dependencies).toEqual({
-      "@vectorize-io/hindsight-client": "1.3.1",
+      "@vectorize-io/hindsight-client": "1.3.2",
     });
   });
 });
