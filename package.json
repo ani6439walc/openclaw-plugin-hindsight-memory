@@ -45,6 +45,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "format": "prettier --write '*.md' '*.json' '*.ts' 'src/**/*.ts' 'scripts/*.mjs' '.github/workflows/*.yml'",
+    "format:check": "prettier --check '*.md' '*.json' '*.ts' 'src/**/*.ts' 'scripts/*.mjs' '.github/workflows/*.yml'",
     "test": "vitest run src --maxWorkers=1 --no-file-parallelism",
     "clean": "node -e \"require('node:fs').rmSync('dist', {recursive:true, force:true})\"",
     "build": "pnpm run clean && tsc",

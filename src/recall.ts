@@ -240,7 +240,7 @@ export function createRecall(
       const sessionKeyForCache = sessionKey;
       const resolvedCtxForRecall = resolveSessionIdentity(ctx);
 
-      const bankId = deriveBankId(resolvedCtxForRecall, pluginConfig);
+      const bankId = deriveBankId(ctx, pluginConfig);
       debug(
         `[Hindsight] before_prompt_build - bank: ${bankId}, channel: ${resolvedCtxForRecall?.messageProvider}/${resolvedCtxForRecall?.channelId}`,
       );

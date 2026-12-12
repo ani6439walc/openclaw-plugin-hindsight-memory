@@ -59,7 +59,7 @@
           "agentMap": {
             "type": "object",
             "additionalProperties": false,
-            "description": "Map host agent IDs to pre-created banks.",
+            "description": "Map host agent IDs to pre-created banks shared by all sessions of their mapped agents.",
             "patternProperties": {
               ".*": {
                 "type": "string"

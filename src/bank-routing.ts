@@ -24,7 +24,7 @@ export function parseSessionKey(sessionKey: string): ParsedSessionKey {
   // OpenClaw's Control UI creates `agent:<id>:dashboard:<opaque-id>` keys.
   // Recover only the agent identity: "dashboard" is a session namespace, not
   // a delivery provider or chat identifier.
-  if (parts.length === 4 && parts[2] === "dashboard") {
+  if (parts.length >= 4 && parts[2] === "dashboard") {
     return {
       agentId: parts[1],
     };
@@ -117,18 +117,50 @@ function mappedBankIdForAgent(
   if (agentId && map && Object.hasOwn(map, agentId))
     return normalizeNonEmptyString(map[agentId]);
 }
+function externalChannelScope(
+  provider?: string,
+  channel?: string,
+): string | undefined {
+  if (
+    !channel ||
+    channel === "main" ||
+    (provider && ["main", "cron", "heartbeat", "subagent"].includes(provider))
+  )
+    return undefined;
+  return provider ? `${provider}:${channel}` : channel;
+}
+function bankForScope(
+  agent: string | undefined,
+  scope: string | undefined,
+  config: PluginConfig,
+): string {
+  if (!agent) return config.bank?.defaultId?.trim() || "openclaw";
+  const mapped = mappedBankIdForAgent(agent, config);
+  if (mapped) return mapped;
+  const privateBank = encodeURIComponent(agent);
+  return scope ? `${privateBank}::${encodeURIComponent(scope)}` : privateBank;
+}
+
 export function deriveBankId(
   ctx: PluginHookAgentContext | undefined,
   config: PluginConfig,
 ): string {
-  const agent =
-    normalizeNonEmptyString(ctx?.agentId) ??
-    (ctx?.sessionKey ? parseSessionKey(ctx.sessionKey).agentId : undefined);
-  return (
-    mappedBankIdForAgent(agent, config) ??
-    (agent
-      ? encodeURIComponent(agent)
-      : config.bank?.defaultId?.trim() || "openclaw")
+  const parsed = ctx?.sessionKey ? parseSessionKey(ctx.sessionKey) : {};
+  // A host key includes the channel type and topic even when channelId is just a native ID.
+  const scope =
+    externalChannelScope(parsed.provider, parsed.channel) ??
+    externalChannelScope(
+      normalizeNonEmptyString(ctx?.messageProvider) ??
+        normalizeNonEmptyString(ctx?.channel) ??
+        parsed.provider,
+      normalizeNonEmptyString(ctx?.channelId) ??
+        normalizeNonEmptyString(ctx?.chatId) ??
+        normalizeNonEmptyString(ctx?.channelContext?.chat?.id),
+    );
+  return bankForScope(
+    normalizeNonEmptyString(ctx?.agentId) ?? parsed.agentId,
+    scope,
+    config,
   );
 }
 interface KnowledgeToolBankResolution {
@@ -191,7 +223,6 @@ export function resolveBankIdForKnowledgeTools(
     agentId: normalizeNonEmptyString(audience?.agentId) ?? agentId,
     sessionKey,
   });
-  const bankId = deriveBankId(resolvedCtx, config);
   let identityError = validateMemoryAudienceForToolContext(
     audience,
     agentId,
@@ -205,5 +236,17 @@ export function resolveBankIdForKnowledgeTools(
       identityError =
         "Hindsight knowledge tools skipped: missing agent identity for non-session invocation.";
   }
-  return { bankId, resolvedCtx, identityError };
+  let scope: string | undefined;
+  if (!identityError && audience?.kind === "conversation") {
+    const audienceKey = audience.sessionKey.trim();
+    const parsed = parseSessionKey(audienceKey);
+    scope =
+      externalChannelScope(parsed.provider, parsed.channel) ??
+      `conversation:${audienceKey}`;
+  }
+  return {
+    bankId: bankForScope(resolvedCtx?.agentId, scope, config),
+    resolvedCtx,
+    identityError,
+  };
 }

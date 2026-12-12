@@ -15,6 +15,8 @@ import { readdir, readFile, rename } from "fs/promises";
 import { randomUUID, createHash } from "crypto";
 import { dirname, join, resolve } from "path";
 
+const ORDERED_FILENAME = /^\d{16}-\d{30}-[a-f0-9]{64}\.json$/;
+
 interface QueuedRetainPayload {
   content: string;
   documentId?: string;
@@ -93,9 +95,27 @@ export class RetainQueue {
     signal?: AbortSignal,
   ): Promise<{ items: QueuedRetain[]; pending: number }> {
     signal?.throwIfAborted();
-    const names = (await readdir(this.directory)).filter((name) =>
-      name.endsWith(".json"),
-    );
+    const listCandidates = async () =>
+      (await readdir(this.directory)).filter((name) => name.endsWith(".json"));
+    let names = await listCandidates();
+    const legacy = names.filter((name) => !ORDERED_FILENAME.test(name));
+    if (legacy.length) {
+      for (const name of legacy) {
+        signal?.throwIfAborted();
+        const path = join(this.directory, name);
+        try {
+          const item = parseQueuedRetain(
+            await readFile(path, { encoding: "utf8", signal }),
+          );
+          signal?.throwIfAborted();
+          await rename(path, item ? this.orderedPath(item) : path + ".corrupt");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      this.syncDirectory();
+      names = await listCandidates();
+    }
     names.sort();
     this.indexFiles(names);
     const items: QueuedRetain[] = [];

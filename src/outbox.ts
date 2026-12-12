@@ -1,5 +1,5 @@
 import { watch, existsSync, type FSWatcher } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 import { RetainQueue } from "./retain-queue.js";
@@ -30,14 +30,98 @@ function toStringMetadata(
   return out;
 }
 
+// Keep a parent watch while the directory is missing. A recreated directory
+// can reuse its inode, so directory rename events always invalidate the watch.
+function watchQueue(
+  queue: RetainQueue,
+  setPending: (pending: boolean) => void,
+): () => void {
+  const directoryName = basename(queue.directory);
+  const options = { persistent: false };
+  let parent: FSWatcher | undefined;
+  let child: FSWatcher | undefined;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  let failures = 0;
+  let stopped = false;
+
+  function rebind() {
+    if (stopped) return;
+    clearTimeout(retry);
+    retry = undefined;
+    child?.close();
+    child = undefined;
+    try {
+      if (!parent) {
+        const watcher = watch(
+          dirname(queue.directory),
+          options,
+          (_event, name) => {
+            if (parent === watcher && (!name || name === directoryName))
+              rebind();
+          },
+        );
+        parent = watcher;
+        const replaceParent = () => {
+          if (parent !== watcher) return;
+          parent = undefined;
+          watcher.close();
+          rebind();
+        };
+        watcher.on("error", replaceParent).on("close", replaceParent);
+      }
+      const watcher = watch(queue.directory, options, (event, name) => {
+        if (child !== watcher) return;
+        if (!name || (event === "rename" && name === directoryName)) rebind();
+        else if (
+          name.endsWith(".json") &&
+          existsSync(join(queue.directory, name))
+        )
+          setPending(true);
+      });
+      child = watcher;
+      const replaceChild = () => {
+        if (child === watcher) rebind();
+      };
+      watcher.on("error", replaceChild).on("close", replaceChild);
+      setPending(queue.size() > 0);
+      failures = 0;
+    } catch (error) {
+      child?.close();
+      child = undefined;
+      if (failures < 10) {
+        retry = setTimeout(rebind, Math.min(50 * 2 ** failures, 5000));
+        retry.unref();
+        failures++;
+      } else {
+        log.warn("retain queue watcher recovery exhausted: " + String(error));
+      }
+    }
+  }
+
+  rebind();
+  return () => {
+    stopped = true;
+    clearTimeout(retry);
+    child?.close();
+    child = undefined;
+    parent?.close();
+    parent = undefined;
+  };
+}
+
 export class RetainOutbox {
   private queue?: RetainQueue;
-  private watcher?: FSWatcher;
+  private stopWatching?: () => void;
   private draining = false;
   private timer?: ReturnType<typeof setTimeout>;
   constructor(private readonly lifecycle: ClientLifecycle) {}
-  private schedule() {
-    if (!this.watcher || this.timer) return;
+  private setPending(pending: boolean) {
+    if (!pending) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+      return;
+    }
+    if (this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       void this.drain().catch((error) =>
@@ -49,28 +133,13 @@ export class RetainOutbox {
   start() {
     this.stop();
     this.queue = new RetainQueue(defaultRetainQueuePath());
-    const queue = this.queue;
-    this.watcher = watch(
-      queue.directory,
-      { persistent: false },
-      (_event, name) => {
-        if (this.queue !== queue) return;
-        if (
-          name
-            ? name.endsWith(".json") && existsSync(join(queue.directory, name))
-            : queue.size() > 0
-        )
-          this.schedule();
-      },
+    this.stopWatching = watchQueue(this.queue, (pending) =>
+      this.setPending(pending),
     );
-    this.watcher.on("error", (error) =>
-      log.error("retain queue watcher failed", error),
-    );
-    if (queue.size()) this.schedule();
   }
   stop() {
-    this.watcher?.close();
-    this.watcher = undefined;
+    this.stopWatching?.();
+    this.stopWatching = undefined;
     clearTimeout(this.timer);
     this.timer = undefined;
     this.draining = false;
@@ -79,24 +148,22 @@ export class RetainOutbox {
   async enqueue(bankId: string, request: RetainRequest, immediate: boolean) {
     this.queue ??= new RetainQueue(defaultRetainQueuePath());
     this.queue.enqueue(bankId, request);
-    this.schedule();
-    if (immediate && this.watcher) await this.drain();
+    if (this.stopWatching) {
+      this.setPending(true);
+      if (immediate) await this.drain();
+    }
   }
   private async drain() {
     const queue = this.queue,
       signal = this.lifecycle.signal;
-    if (!this.watcher || !queue || this.draining || signal.aborted) return;
+    if (!this.stopWatching || !queue || this.draining || signal.aborted) return;
     this.draining = true;
     try {
       await flushRetainQueue(queue, () => this.lifecycle.ready(), signal);
     } finally {
       if (!signal.aborted && this.queue === queue) {
         this.draining = false;
-        if (queue.size()) this.schedule();
-        else {
-          clearTimeout(this.timer);
-          this.timer = undefined;
-        }
+        this.setPending(queue.size() > 0);
       }
     }
   }

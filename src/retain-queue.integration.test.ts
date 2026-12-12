@@ -604,9 +604,9 @@ describe("agentBankMap routes retains to the mapped bank", () => {
     // Two different agents, one named bank.
     expect(server.retainUrls[0]).toContain("/banks/ps-technology/");
     expect(server.retainUrls[1]).toContain("/banks/ps-technology/");
-    // The unmapped agent keeps the bank it would have derived anyway.
-    expect(server.retainUrls[2]).toContain("stranger");
-    expect(server.retainUrls[2]).not.toContain("ps-technology");
+    expect(server.retainUrls[2]).toContain(
+      `/banks/${encodeURIComponent("stranger::discord%3Adirect%3As3")}/`,
+    );
 
     await service.stop();
   });

@@ -1,7 +1,7 @@
 import { RetainQueue } from "./retain-queue.js";
 import { defaultRetainQueuePath } from "./outbox.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import plugin from "./index.js";
@@ -139,6 +139,41 @@ it("sleeps on an empty outbox and wakes for a file published by another producer
     await vi.advanceTimersByTimeAsync(60_000);
     await vi.waitFor(() => expect(producer.peek()).toHaveLength(0));
     expect(batch).toHaveBeenCalledTimes(1);
+    const scans = size.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(180_000);
+    expect(size).toHaveBeenCalledTimes(scans);
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    dispose();
+  }
+});
+
+it("rebinds to a recreated empty directory and drains a later independent publication", async () => {
+  vi.useFakeTimers();
+  const size = vi.spyOn(RetainQueue.prototype, "size");
+  const batch = vi.spyOn(RetainQueue.prototype, "batch");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => Response.json({ api_version: "1.3.0", success: true })),
+  );
+  const { service, dispose } = register();
+  try {
+    await service.start();
+    expect(vi.getTimerCount()).toBe(0);
+    const directory = defaultRetainQueuePath();
+    rmSync(directory, { recursive: true });
+    mkdirSync(directory);
+    await vi.waitFor(() => expect(size.mock.calls.length).toBeGreaterThan(1));
+    expect(vi.getTimerCount()).toBe(0);
+    const producer = new RetainQueue(directory);
+    producer.enqueue("bot", {
+      content: "after recreation",
+      operationId: "recreated",
+    });
+    await vi.waitFor(() => expect(vi.getTimerCount()).toBe(1));
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(producer.size()).toBe(0));
     const scans = size.mock.calls.length;
     await vi.advanceTimersByTimeAsync(180_000);
     expect(size).toHaveBeenCalledTimes(scans);

@@ -465,7 +465,9 @@ describe("knowledge tools V2 authority & prepared memoryAudience (#13)", () => {
       assertMemoryAudienceCurrent() {},
     });
 
-    const expectedSubagentEncoded = encodeURIComponent("main");
+    const expectedSubagentEncoded = encodeURIComponent(
+      "main::telegram%3Adirect%3A554433",
+    );
 
     await subagentTools
       .find((t) => t.name === "memory_store")!

@@ -1,8 +1,8 @@
 import { flushRetainQueue } from "./outbox.js";
 import { buildRetainRequest } from "./retain.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, rmSync, readdirSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { HindsightClient } from "@vectorize-io/hindsight-client";
@@ -119,4 +119,30 @@ describe("RetainQueue operation id persistence", () => {
 
     expect(queue.peek().map((item) => item.content)).toEqual(["second"]);
   });
+});
+
+it("normalizes older hash-only files before taking the first 50 items", async () => {
+  const queue = new RetainQueue(makeQueuePath());
+  for (let n = 0; n < 55; n++)
+    queue.enqueue("bank", { content: String(n), documentId: "conversation" });
+  const id = "old-14";
+  const hash = createHash("sha256").update(id).digest("hex");
+  const item = {
+    id,
+    bankId: "bank",
+    content: "oldest",
+    documentId: "conversation",
+    createdAt: "2020-01-01T00:00:00.000Z",
+    metadata: {},
+  };
+  writeFileSync(join(queue.directory, hash + ".json"), JSON.stringify(item));
+  writeFileSync(join(queue.directory, "broken.json"), "invalid");
+  const { items, pending } = await queue.batch(50);
+  expect(items).toHaveLength(50);
+  expect(items[0]).toEqual(item);
+  expect(pending).toBe(56);
+  expect(readdirSync(queue.directory)).toContain("broken.json.corrupt");
+  expect(readdirSync(queue.directory)).not.toContain(hash + ".json");
+  queue.remove(id);
+  expect(queue.size()).toBe(55);
 });

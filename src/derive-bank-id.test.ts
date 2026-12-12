@@ -40,3 +40,28 @@ it("validates supplied audiences on mapped agents and requires a non-session age
     ).identityError,
   ).toMatch(/missing agent/);
 });
+
+it.each([
+  "main",
+  "dashboard:ui",
+  "cron:job",
+  "heartbeat:tick",
+  "subagent:worker",
+])("keeps an internal %s session in the private agent bank", (suffix) =>
+  expect(deriveBankId({ sessionKey: "agent:bot:" + suffix }, {})).toBe("bot"),
+);
+it("uses a channel-specific bank for external hooks unless the agent is mapped", () => {
+  const sessionKey = "agent:a/b:discord:group:c/1";
+  const expected = "a%2Fb::discord%3Agroup%3Ac%2F1";
+  expect(deriveBankId({ sessionKey }, {})).toBe(expected);
+  expect(
+    deriveBankId(
+      { sessionKey, channelId: "c/1", messageProvider: "discord" },
+      {},
+    ),
+  ).toBe(expected);
+  expect(deriveBankId({ agentId: "a/b", channelId: "c/1" }, {})).toBe(
+    "a%2Fb::c%2F1",
+  );
+  expect(deriveBankId({ sessionKey }, config)).toBe("team");
+});

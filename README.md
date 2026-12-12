@@ -122,7 +122,7 @@ before validation. Move existing remote connection and routing settings into the
 
 ## Configuration
 
-The plugin accepts six root fields: `baseUrl`, `apiKey`, `bank`, `recall`, `retain` and `logging`. Operators provision the target banks and configure their policies on the server. Explicit agent mappings use trimmed, case-sensitive keys and values. Without a mapping, the plugin uses the percent-encoded host agent ID (from the hook context or session key). Only a hook without an agent identity uses `bank.defaultId`, which defaults to `openclaw`.
+The plugin accepts six root fields: `baseUrl`, `apiKey`, `bank`, `recall`, `retain` and `logging`. Operators provision the target banks and configure their policies on the server.
 
 ```json
 {
@@ -134,15 +134,21 @@ The plugin accepts six root fields: `baseUrl`, `apiKey`, `bank`, `recall`, `reta
 }
 ```
 
+### Bank routing
+
+An explicit entry in `bank.agentMap` is a **trust boundary**. Every session of every agent mapped to the same bank can recall its contents, including new automatic retains and manual writes from private sessions and shared channels. Mapping keys and values are trimmed and case-sensitive.
+
+An unmapped agent uses its percent-encoded host agent ID for owner-private and internal sessions. External channels get separate banks derived from the agent, provider and channel. For example, `agent:bot:discord:group:room` uses `bot::discord%3Agroup%3Aroom` for automatic recall, retain and conversation tools. Tools use the host-prepared audience's session key, including when a subagent inherits a parent conversation. An audience marked as a conversation with no external channel gets a bank scoped to its session key. Only automatic calls without an agent identity use `bank.defaultId`, which defaults to `openclaw`.
+
 ### Upgrading existing configurations
 
-The schema rejects unknown properties at the root and in each section. Remove `bank.granularity`, `bank.dynamic` and `bank.id` before loading this version. Map each agent that should continue using an existing bank to its exact server-side bank ID. A shared bank needs an explicit mapping for each participating agent. Review access before consolidating old user- or channel-specific banks.
+The schema rejects unknown properties at the root and in each section. Remove `bank.granularity`, `bank.dynamic` and `bank.id` before loading this version. If an agent serves both private and shared contexts, leave it unmapped to preserve isolation, or split those contexts across agents mapped to distinct banks. Map agents to the same existing server-side bank only when you intend all their sessions to share its history and future writes. Changing routing leaves existing data in its original bank.
 
 Remove `recall.preferObservations`, `recall.preamble`, `recall.roles`, `retain.toolCalls`, `retain.roles`, `retain.tags`, `retain.source`, `retain.context`, `retain.queue`, `logging.summaryIntervalMs` and `logging.perfTiming`. The offline historical backfill CLI and npm tarball scripts have been removed. Drain a legacy JSONL queue or a custom queue directory before switching. Existing per-item outbox files in the default directory remain deliverable.
 
 | Option                    | Default           | Description                                                                                                                                                                                                                                                                                     |
 | ------------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bank.agentMap`           | {}                | Host agent ID to pre-created bank ID.                                                                                                                                                                                                                                                           |
+| `bank.agentMap`           | {}                | Host agent ID to a bank shared by all its sessions.                                                                                                                                                                                                                                             |
 | `bank.defaultId`          | "openclaw"        | Hook fallback when the agent ID is unavailable.                                                                                                                                                                                                                                                 |
 | `recall.skipSessions`     | `[]`              | Session-key globs that skip automatic recall. `["**"]` disables it globally; explicit tools are unaffected.                                                                                                                                                                                     |
 | `retain.skipSessions`     | `[]`              | Session-key globs that skip automatic retention, including session-end tail retention. `["**"]` disables it globally; explicit tools are unaffected.                                                                                                                                            |
@@ -304,7 +310,7 @@ Merge migrated patterns with any patterns already in the corresponding list. Exi
 
 ### Durable conversation retention
 
-Auto-retain persists each eligible transcript as a private per-item file under `$OPENCLAW_STATE_DIR/plugins/hindsight-memory/retain-queue.jsonl.d` (normally under `~/.openclaw`). Gateway startup scans for pending files. The Gateway watches the outbox directory for newly published files, including files written by other processes. A service-owned turn can drain immediately. A one-shot 60-second retry runs only while items remain. Each batch reads up to 50 deliverable items, quarantines malformed files, and removes acknowledged items. Pending files have no expiry. Each operation ID survives a lost acknowledgement or restart.
+Auto-retain persists each eligible transcript as a private per-item file under `$OPENCLAW_STATE_DIR/plugins/hindsight-memory/retain-queue.jsonl.d` (normally under `~/.openclaw`). Gateway startup scans for pending files. The Gateway watches for files published by any producer and rebinds its watcher when the outbox directory is replaced. A parent directory watch and bounded backoff cover temporary directory loss. A healthy empty outbox has no polling timer. A service-owned turn can drain immediately. A one-shot 60-second retry runs only while items remain. Before selecting a batch of up to 50 items, the Gateway normalizes any legacy hash-only filenames so older items keep their place in FIFO order. It quarantines malformed files and removes acknowledged items. Pending files have no expiry. Each operation ID survives a lost acknowledgement or restart.
 
 ## Retention details
 
