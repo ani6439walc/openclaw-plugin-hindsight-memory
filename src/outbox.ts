@@ -41,7 +41,7 @@ function watchQueue(
   let parent: FSWatcher | undefined;
   let child: FSWatcher | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
-  let failures = 0;
+  let retryDelayMs = 50;
   let stopped = false;
 
   function rebind() {
@@ -50,25 +50,24 @@ function watchQueue(
     retry = undefined;
     child?.close();
     child = undefined;
+    parent?.close();
+    parent = undefined;
     try {
-      if (!parent) {
-        const watcher = watch(
-          dirname(queue.directory),
-          options,
-          (_event, name) => {
-            if (parent === watcher && (!name || name === directoryName))
-              rebind();
-          },
-        );
-        parent = watcher;
-        const replaceParent = () => {
-          if (parent !== watcher) return;
-          parent = undefined;
-          watcher.close();
+      const parentDir = dirname(queue.directory);
+      const parentWatch = watch(parentDir, options, (event, name) => {
+        if (
+          parent === parentWatch &&
+          (!name ||
+            name === directoryName ||
+            (event === "rename" && name === basename(parentDir)))
+        )
           rebind();
-        };
-        watcher.on("error", replaceParent).on("close", replaceParent);
-      }
+      });
+      parent = parentWatch;
+      const replaceParent = () => {
+        if (parent === parentWatch) rebind();
+      };
+      parentWatch.on("error", replaceParent).on("close", replaceParent);
       const watcher = watch(queue.directory, options, (event, name) => {
         if (child !== watcher) return;
         if (!name || (event === "rename" && name === directoryName)) rebind();
@@ -84,17 +83,17 @@ function watchQueue(
       };
       watcher.on("error", replaceChild).on("close", replaceChild);
       setPending(queue.size() > 0);
-      failures = 0;
+      retryDelayMs = 50;
     } catch (error) {
       child?.close();
       child = undefined;
-      if (failures < 10) {
-        retry = setTimeout(rebind, Math.min(50 * 2 ** failures, 5000));
-        retry.unref();
-        failures++;
-      } else {
-        log.warn("retain queue watcher recovery exhausted: " + String(error));
-      }
+      if (retryDelayMs === 50)
+        log.warn(
+          "retain queue watcher unavailable, retrying: " + String(error),
+        );
+      retry = setTimeout(rebind, retryDelayMs);
+      retry.unref();
+      retryDelayMs = Math.min(retryDelayMs * 2, 5000);
     }
   }
 

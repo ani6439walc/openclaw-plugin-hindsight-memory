@@ -8,7 +8,7 @@ import type {
 import { createHash, randomUUID } from "node:crypto";
 import { scopeClient, type ClientLifecycle } from "./client.js";
 import { summarizeRecall } from "./recall-summary.js";
-import { deriveBankId, resolveSessionIdentity } from "./bank-routing.js";
+import { resolveMemoryBank, resolveSessionIdentity } from "./bank-routing.js";
 import {
   compileSessionPatterns,
   shouldSkipSession,
@@ -238,9 +238,12 @@ export function createRecall(
       )
         return null;
       const sessionKeyForCache = sessionKey;
+      const { bankId, identityError } = resolveMemoryBank(ctx, pluginConfig);
+      if (identityError !== undefined) {
+        debug(`Skipping recall: ${identityError}`);
+        return null;
+      }
       const resolvedCtxForRecall = resolveSessionIdentity(ctx);
-
-      const bankId = deriveBankId(ctx, pluginConfig);
       debug(
         `[Hindsight] before_prompt_build - bank: ${bankId}, channel: ${resolvedCtxForRecall?.messageProvider}/${resolvedCtxForRecall?.channelId}`,
       );
@@ -490,6 +493,7 @@ export function createRecall(
         finishStage({ state: "skipped", reason: "client_unavailable" });
         return null;
       }
+      assertCurrent();
       const client = scopeClient(rawClient, bankId);
 
       if (!decision.enabled) {

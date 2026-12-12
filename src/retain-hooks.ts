@@ -12,7 +12,7 @@ import {
   compileSessionPatterns,
   shouldSkipSession,
 } from "./session-patterns.js";
-import { deriveBankId } from "./bank-routing.js";
+import { resolveMemoryBank } from "./bank-routing.js";
 import { buildRetainRequest, prepareRetentionTranscript } from "./retain.js";
 import { setCappedMapValue } from "./cache.js";
 import {
@@ -50,13 +50,15 @@ export function registerRetainHooks(
     if (!retainLifecycleIsCurrent()) return;
     try {
       // Avoid cross-session contamination: only use context carried by this event.
-      const eventSessionKey =
-        "sessionKey" in event ? event.sessionKey : undefined;
-      const effectiveCtx =
-        ctx ||
-        (eventSessionKey
-          ? ({ sessionKey: eventSessionKey } as PluginHookAgentContext)
-          : undefined);
+      const effectiveCtx = {
+        ...ctx,
+        sessionKey:
+          ctx?.sessionKey ??
+          ("sessionKey" in event ? event.sessionKey : undefined),
+        sessionId:
+          ctx?.sessionId ??
+          ("sessionId" in event ? event.sessionId : undefined),
+      };
 
       // Check if this is an inter-session / subagent completion internal event
       if (isInterSessionInternalEvent(effectiveCtx)) {
@@ -71,7 +73,15 @@ export function registerRetainHooks(
         shouldSkipSession(effectiveCtx?.sessionKey, skipRetainPatterns)
       )
         return;
-      const bankId = deriveBankId(effectiveCtx, pluginConfig);
+      const { bankId, identityError } = resolveMemoryBank(
+        effectiveCtx,
+        pluginConfig,
+      );
+      if (identityError !== undefined) {
+        debug(`Skipping retain: ${identityError}`);
+        return;
+      }
+      ctx?.assertMemoryAudienceCurrent?.();
       // `event.success === false` is a per-agent-end signal; session_end
       // doesn't carry it and a failed last turn shouldn't block the final
       // flush of preceding successful turns. (#1726)
@@ -82,9 +92,7 @@ export function registerRetainHooks(
 
       const retainEveryN = pluginConfig.retain.everyNTurns;
       const sessionKey = effectiveCtx?.sessionKey ?? "session";
-      const sessionId =
-        effectiveCtx?.sessionId ??
-        ("sessionId" in event ? event.sessionId : undefined);
+      const sessionId = effectiveCtx.sessionId;
       const fallbackTrackingKey = JSON.stringify([bankId, sessionKey]);
       const incarnationTrackingKey = sessionId
         ? JSON.stringify([bankId, sessionKey, sessionId])
@@ -246,6 +254,7 @@ export function registerRetainHooks(
         },
       );
       ctx?.hookInvocation?.assertActive();
+      ctx?.assertMemoryAudienceCurrent?.();
       await outbox.enqueue(bankId, retainRequest, !force);
     } catch (error) {
       log.error("error retaining messages", error);

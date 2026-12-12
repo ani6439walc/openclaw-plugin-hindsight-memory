@@ -1,17 +1,22 @@
 import { expect, it } from "vitest";
-import {
-  deriveBankId,
-  resolveBankIdForKnowledgeTools,
-} from "./bank-routing.js";
+import { resolveMemoryBank } from "./bank-routing.js";
 const config = { bank: { defaultId: "fallback", agentMap: { "a/b": "team" } } };
-it("prefers the explicit agent, then the session agent, then the default", () => {
+it("accepts a mapped session agent or explicit non-session agent and rejects unidentified calls", () => {
+  expect(resolveMemoryBank({ sessionKey: "agent:a/b:main" }, config)).toEqual({
+    bankId: "team",
+  });
+  expect(resolveMemoryBank({ agentId: "b/c" }, config)).toEqual({
+    bankId: "b%2Fc",
+  });
+  expect(resolveMemoryBank({ agentId: "constructor" }, config)).toEqual({
+    bankId: "constructor",
+  });
+  expect(resolveMemoryBank(undefined, config)).toEqual({
+    identityError: expect.stringMatching(/missing agent/),
+  });
   expect(
-    deriveBankId({ agentId: "a/b", sessionKey: "agent:other:main" }, config),
-  ).toBe("team");
-  expect(deriveBankId({ sessionKey: "agent:b/c:main" }, config)).toBe("b%2Fc");
-  expect(deriveBankId(undefined, config)).toBe("fallback");
-  expect(deriveBankId(undefined, {})).toBe("openclaw");
-  expect(deriveBankId({ agentId: "constructor" }, config)).toBe("constructor");
+    resolveMemoryBank({ sessionId: "active", agentId: "bot" }, config),
+  ).toEqual({ identityError: expect.stringMatching(/memoryAudience/) });
 });
 it("validates supplied audiences on mapped agents and requires a non-session agent", () => {
   for (const memoryAudience of [
@@ -21,7 +26,7 @@ it("validates supplied audiences on mapped agents and requires a non-session age
     { kind: "conversation", agentId: "a/b", sessionKey: "agent:a/b:main" },
   ]) {
     expect(
-      resolveBankIdForKnowledgeTools(
+      resolveMemoryBank(
         {
           agentId: "a/b",
           sessionKey: "agent:a/b:main",
@@ -32,7 +37,7 @@ it("validates supplied audiences on mapped agents and requires a non-session age
     ).toBeTruthy();
   }
   expect(
-    resolveBankIdForKnowledgeTools(
+    resolveMemoryBank(
       {
         memoryAudience: { kind: "owner-private", agentId: "unmapped" },
       } as never,
@@ -48,20 +53,13 @@ it.each([
   "heartbeat:tick",
   "subagent:worker",
 ])("keeps an internal %s session in the private agent bank", (suffix) =>
-  expect(deriveBankId({ sessionKey: "agent:bot:" + suffix }, {})).toBe("bot"),
-);
-it("uses a channel-specific bank for external hooks unless the agent is mapped", () => {
-  const sessionKey = "agent:a/b:discord:group:c/1";
-  const expected = "a%2Fb::discord%3Agroup%3Ac%2F1";
-  expect(deriveBankId({ sessionKey }, {})).toBe(expected);
   expect(
-    deriveBankId(
-      { sessionKey, channelId: "c/1", messageProvider: "discord" },
+    resolveMemoryBank(
+      {
+        sessionKey: "agent:bot:" + suffix,
+        memoryAudience: { kind: "owner-private", agentId: "bot" },
+      },
       {},
     ),
-  ).toBe(expected);
-  expect(deriveBankId({ agentId: "a/b", channelId: "c/1" }, {})).toBe(
-    "a%2Fb::c%2F1",
-  );
-  expect(deriveBankId({ sessionKey }, config)).toBe("team");
-});
+  ).toEqual({ bankId: "bot" }),
+);

@@ -556,13 +556,19 @@ describe("session_end flushes the un-retained tail (#4341)", () => {
 });
 
 // The bank id lives in the retain URL, so these pin the routing itself rather than
-// deriveBankId's return value — what would break is a call site reaching the client
+// the resolver's return value — what would break is a call site reaching the client
 // without consulting the map. (#3890)
 describe("agentBankMap routes retains to the mapped bank", () => {
   const ctxFor = (agentId: string, session: string) =>
     ({
       agentId,
       sessionKey: `agent:${agentId}:discord:direct:${session}`,
+      memoryAudience: {
+        kind: "conversation",
+        agentId,
+        sessionId: session,
+        sessionKey: `agent:${agentId}:discord:direct:${session}`,
+      },
       messageProvider: "discord",
       channelId: `direct:${session}`,
       senderId: `user-${session}`,

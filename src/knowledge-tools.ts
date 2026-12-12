@@ -19,10 +19,7 @@ import type {
 } from "./types.js";
 import type { AnyAgentTool } from "openclaw/plugin-sdk/plugin-entry";
 import { buildClientOptions, detectExternalApi, USER_AGENT } from "./client.js";
-import {
-  resolveBankIdForKnowledgeTools,
-  normalizeNonEmptyString,
-} from "./bank-routing.js";
+import { resolveMemoryBank, normalizeNonEmptyString } from "./bank-routing.js";
 import * as log from "./logger.js";
 const catalogTools = [
   {
@@ -609,13 +606,12 @@ export function registerKnowledgeTools(
           assertLiveToolAuthority(ctx),
         );
         guard.assertAuthority();
-        const resolution = resolveBankIdForKnowledgeTools(ctx, config);
-        if (resolution.identityError) {
+        const resolution = resolveMemoryBank(ctx, config);
+        if (resolution.identityError !== undefined) {
+          const message = `Hindsight knowledge tools skipped: ${resolution.identityError}`;
           return {
-            content: [
-              { type: "text" as const, text: resolution.identityError },
-            ],
-            details: { error: resolution.identityError },
+            content: [{ type: "text" as const, text: message }],
+            details: { error: message },
           };
         }
         const options = buildClientOptions(detectExternalApi(config));

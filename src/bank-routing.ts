@@ -1,6 +1,5 @@
 import type {
   MemoryAudience,
-  OpenClawPluginToolContext,
   PluginConfig,
   PluginHookAgentContext,
 } from "./types.js";
@@ -129,124 +128,87 @@ function externalChannelScope(
     return undefined;
   return provider ? `${provider}:${channel}` : channel;
 }
-function bankForScope(
-  agent: string | undefined,
-  scope: string | undefined,
-  config: PluginConfig,
-): string {
-  if (!agent) return config.bank?.defaultId?.trim() || "openclaw";
-  const mapped = mappedBankIdForAgent(agent, config);
-  if (mapped) return mapped;
-  const privateBank = encodeURIComponent(agent);
-  return scope ? `${privateBank}::${encodeURIComponent(scope)}` : privateBank;
-}
+type BankResolution =
+  | { bankId: string; identityError?: undefined }
+  | { bankId?: undefined; identityError: string };
 
-export function deriveBankId(
-  ctx: PluginHookAgentContext | undefined,
-  config: PluginConfig,
-): string {
-  const parsed = ctx?.sessionKey ? parseSessionKey(ctx.sessionKey) : {};
-  // A host key includes the channel type and topic even when channelId is just a native ID.
-  const scope =
-    externalChannelScope(parsed.provider, parsed.channel) ??
-    externalChannelScope(
-      normalizeNonEmptyString(ctx?.messageProvider) ??
-        normalizeNonEmptyString(ctx?.channel) ??
-        parsed.provider,
-      normalizeNonEmptyString(ctx?.channelId) ??
-        normalizeNonEmptyString(ctx?.chatId) ??
-        normalizeNonEmptyString(ctx?.channelContext?.chat?.id),
-    );
-  return bankForScope(
-    normalizeNonEmptyString(ctx?.agentId) ?? parsed.agentId,
-    scope,
-    config,
-  );
-}
-interface KnowledgeToolBankResolution {
-  bankId: string;
-  resolvedCtx: PluginHookAgentContext | undefined;
-  identityError?: string;
-}
-
-function validateMemoryAudienceForToolContext(
+function validateMemoryAudience(
   audience: MemoryAudience | undefined,
   ctxAgentId: string | undefined,
   ctxSessionKey: string | undefined,
 ): string | undefined {
   if (audience === undefined) return undefined;
   if (!audience || typeof audience !== "object") {
-    return "Hindsight knowledge tools skipped: malformed memoryAudience.";
+    return "malformed memoryAudience.";
   }
   const audienceAgentId = normalizeNonEmptyString(audience.agentId);
   if (!audienceAgentId) {
-    return "Hindsight knowledge tools skipped: memoryAudience is missing agentId.";
+    return "memoryAudience is missing agentId.";
   }
   if (ctxAgentId && ctxAgentId !== audienceAgentId) {
-    return "Hindsight knowledge tools skipped: memoryAudience agent does not match tool context agent.";
-  }
-  const parsedCtxAgentId = ctxSessionKey
-    ? parseSessionKey(ctxSessionKey).agentId
-    : undefined;
-  if (parsedCtxAgentId && parsedCtxAgentId !== audienceAgentId) {
-    return "Hindsight knowledge tools skipped: memoryAudience agent does not match session key agent.";
+    return "memoryAudience agent does not match host context agent.";
   }
   if (audience.kind === "owner-private") {
     return undefined;
   }
   if (audience.kind === "conversation") {
     if (!ctxSessionKey) {
-      return "Hindsight knowledge tools skipped: conversation memoryAudience requires an active session context.";
+      return "conversation memoryAudience requires an active session context.";
     }
     const audienceSessionKey = normalizeNonEmptyString(audience.sessionKey);
     const audienceSessionId = normalizeNonEmptyString(audience.sessionId);
     if (!audienceSessionKey || !audienceSessionId) {
-      return "Hindsight knowledge tools skipped: conversation memoryAudience is missing sessionKey or sessionId.";
+      return "conversation memoryAudience is missing sessionKey or sessionId.";
     }
     const parsedAudienceAgentId = parseSessionKey(audienceSessionKey).agentId;
     if (parsedAudienceAgentId && parsedAudienceAgentId !== audienceAgentId) {
-      return "Hindsight knowledge tools skipped: conversation memoryAudience sessionKey does not match its agentId.";
+      return "conversation memoryAudience sessionKey does not match its agentId.";
     }
     return undefined;
   }
-  return "Hindsight knowledge tools skipped: unsupported memoryAudience kind.";
+  return "unsupported memoryAudience kind.";
 }
 
-export function resolveBankIdForKnowledgeTools(
-  ctx: OpenClawPluginToolContext,
+/** Resolve the bank before any automatic or manual memory I/O. An inherited
+ * conversation can belong to a different session of the same agent. */
+export function resolveMemoryBank(
+  ctx:
+    | Pick<
+        PluginHookAgentContext,
+        "agentId" | "sessionId" | "sessionKey" | "memoryAudience"
+      >
+    | undefined,
   config: PluginConfig,
-): KnowledgeToolBankResolution {
-  const agentId = normalizeNonEmptyString(ctx.agentId);
-  const sessionKey = normalizeNonEmptyString(ctx.sessionKey);
-  const audience = ctx.memoryAudience;
-  const resolvedCtx = resolveSessionIdentity({
-    agentId: normalizeNonEmptyString(audience?.agentId) ?? agentId,
-    sessionKey,
-  });
-  let identityError = validateMemoryAudienceForToolContext(
-    audience,
-    agentId,
-    sessionKey,
-  );
-  if (!identityError && !mappedBankIdForAgent(resolvedCtx?.agentId, config)) {
-    if ((sessionKey || normalizeNonEmptyString(ctx.sessionId)) && !audience)
-      identityError =
-        "Hindsight knowledge tools skipped: missing host-prepared memoryAudience for session.";
-    if (!sessionKey && !agentId)
-      identityError =
-        "Hindsight knowledge tools skipped: missing agent identity for non-session invocation.";
-  }
-  let scope: string | undefined;
-  if (!identityError && audience?.kind === "conversation") {
-    const audienceKey = audience.sessionKey.trim();
-    const parsed = parseSessionKey(audienceKey);
-    scope =
-      externalChannelScope(parsed.provider, parsed.channel) ??
-      `conversation:${audienceKey}`;
-  }
-  return {
-    bankId: bankForScope(resolvedCtx?.agentId, scope, config),
-    resolvedCtx,
-    identityError,
-  };
+): BankResolution {
+  const explicitAgent = normalizeNonEmptyString(ctx?.agentId);
+  const sessionKey = normalizeNonEmptyString(ctx?.sessionKey);
+  const sessionAgent = sessionKey
+    ? parseSessionKey(sessionKey).agentId
+    : undefined;
+  if (explicitAgent && sessionAgent && explicitAgent !== sessionAgent)
+    return { identityError: "host agent does not match session key agent." };
+  const hostAgent = explicitAgent ?? sessionAgent;
+  const audience = ctx?.memoryAudience;
+  const identityError = validateMemoryAudience(audience, hostAgent, sessionKey);
+  if (identityError) return { identityError };
+  const hasSession = !!(sessionKey || normalizeNonEmptyString(ctx?.sessionId));
+  const agent =
+    hostAgent ??
+    (hasSession ? normalizeNonEmptyString(audience?.agentId) : undefined);
+  if (!agent) return { identityError: "missing agent identity." };
+  const mapped = mappedBankIdForAgent(agent, config);
+  if (mapped) return { bankId: mapped };
+  if (!audience && hasSession)
+    return {
+      identityError: "missing host-prepared memoryAudience for session.",
+    };
+
+  const privateBank = encodeURIComponent(agent);
+  if (audience?.kind !== "conversation") return { bankId: privateBank };
+  const audienceKey = audience.sessionKey.trim();
+  const parsed = parseSessionKey(audienceKey);
+  const scope =
+    externalChannelScope(parsed.provider, parsed.channel) ??
+    `conversation:${audienceKey}`;
+  return { bankId: `${privateBank}::${encodeURIComponent(scope)}` };
 }

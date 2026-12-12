@@ -298,6 +298,30 @@ describe("official OpenClaw plugin contracts", () => {
     return fixture;
   }
 
+  it("skips an unmapped session-end tail when the host omits its audience", async () => {
+    const fixture = await register({ bank: { agentMap: {} } });
+    await fixture.hook("agent_end")(
+      { success: true, messages },
+      {
+        ...agentContext,
+        sessionId: sessionContext.sessionId,
+        memoryAudience: { kind: "owner-private", agentId: "main" },
+      },
+    );
+    const readTail = vi.fn<TranscriptReader["readTail"]>().mockResolvedValue({
+      messages,
+      totalMessages: messages.length,
+      truncated: false,
+    });
+    await fixture.hook("session_end")(sessionEvent, {
+      ...sessionContext,
+      endedTranscript: { available: true, readTail },
+    });
+    expect(readTail).not.toHaveBeenCalled();
+    expect(fixture.queued()).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("flushes a transcript reader's tail without requiring a JSONL file", async () => {
     const fixture = await pendingTail();
     const readTail = vi.fn<TranscriptReader["readTail"]>().mockResolvedValue({

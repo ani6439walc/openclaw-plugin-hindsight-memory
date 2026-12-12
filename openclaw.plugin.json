@@ -70,7 +70,7 @@
           "defaultId": {
             "type": "string",
             "default": "openclaw",
-            "description": "Fallback bank when the hook context has no agent identity."
+            "description": "Accepted for configuration compatibility. Calls without an identifiable agent skip memory access."
           }
         }
       },

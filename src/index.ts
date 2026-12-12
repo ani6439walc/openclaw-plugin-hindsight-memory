@@ -42,12 +42,38 @@ function registerPlugin(api: OpenClawPluginApi) {
       priority: 10,
       prepareTurnContext(request) {
         const { run } = request;
+        // A request may override captured run metadata. Only inherit authority
+        // from the run when its supplied identity still agrees with this request.
+        const sameRun =
+          !(
+            request.sessionKey &&
+            run?.sessionKey &&
+            request.sessionKey !== run.sessionKey
+          ) &&
+          !(run?.sessionId && request.sessionId !== run.sessionId) &&
+          !(request.agentId && run?.agentId && request.agentId !== run.agentId);
+        const audienceSource =
+          request.memoryAudience !== undefined
+            ? request
+            : sameRun
+              ? run
+              : undefined;
         return prepareHindsightTurnContext(
           request,
           {
             sessionKey: request.sessionKey ?? run?.sessionKey,
             sessionId: request.sessionId,
             agentId: request.agentId ?? run?.agentId,
+            memoryAudience: audienceSource?.memoryAudience,
+            assertMemoryAudienceCurrent: () => {
+              request.assertMemoryAudienceCurrent?.();
+              if (
+                sameRun &&
+                run?.assertMemoryAudienceCurrent !==
+                  request.assertMemoryAudienceCurrent
+              )
+                run?.assertMemoryAudienceCurrent?.();
+            },
             runId: run?.runId,
             modelId: request.modelId,
             modelProviderId: request.modelProviderId,

@@ -1,8 +1,5 @@
 import { expect, it } from "vitest";
-import {
-  deriveBankId,
-  resolveBankIdForKnowledgeTools,
-} from "./bank-routing.js";
+import { resolveMemoryBank } from "./bank-routing.js";
 import type { MemoryAudience } from "./types.js";
 
 const main = "agent:bot:main";
@@ -28,25 +25,21 @@ it.each([
       memoryAudience,
       assertInvocationCurrent() {},
     };
-    expect(resolveBankIdForKnowledgeTools(ctx, {})).toMatchObject({
+    expect(resolveMemoryBank(ctx, {})).toMatchObject({
       bankId: expected,
-      identityError: undefined,
     });
     expect(
-      resolveBankIdForKnowledgeTools(ctx, {
+      resolveMemoryBank(ctx, {
         bank: { agentMap: { bot: "shared" } },
       }),
-    ).toMatchObject({ bankId: "shared", identityError: undefined });
+    ).toMatchObject({ bankId: "shared" });
   },
 );
-it("uses the same external bank as automatic recall and retain", () => {
-  const ctx = {
-    agentId: "bot",
-    sessionKey: external,
-    memoryAudience: conversation(external),
-    assertInvocationCurrent() {},
-  };
-  expect(resolveBankIdForKnowledgeTools(ctx, {}).bankId).toBe(
-    deriveBankId(ctx, {}),
-  );
+it("uses a private audience even when the invoking session has an external channel", () => {
+  expect(
+    resolveMemoryBank(
+      { agentId: "bot", sessionKey: external, memoryAudience: owner },
+      {},
+    ),
+  ).toEqual({ bankId: "bot" });
 });
