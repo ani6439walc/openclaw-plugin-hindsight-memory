@@ -12,14 +12,19 @@ Preserve the Vectorize AI, Inc. MIT copyright notice in [LICENSE](LICENSE).
 `package.json` pins `@vectorize-io/hindsight-client` to `1.3.2`. The remote
 Hindsight Server must be at least `1.3.0` and have document text storage enabled.
 
+- **Last reviewed upstream commit**: `87be3538bf93d3377abdd0569407348da2f10f58`
+
 1. On each OpenClaw or Hindsight Memory upgrade, check `vectorize-io/hindsight`
    `hindsight-integrations/openclaw` and `@vectorize-io/hindsight-client` for new
    versions or commits.
-2. Review any updates against the recorded baseline using commit diffs or
+2. Review any updates against the **last reviewed upstream commit** (and the
+   pinned `@vectorize-io/hindsight-client` version) using commit diffs or
    changelogs.
 3. Port any new behavior or fixes this fork needs.
-4. Update this guide's recorded upstream version or commit in the same change
-   or PR. Update the README too wherever it records that baseline.
+4. Keep the historical upstream and fork import SHAs fixed; update the **last
+   reviewed upstream commit** (and `@vectorize-io/hindsight-client` version, if
+   changed) in this guide in the same change or PR. Update the README too
+   wherever it records the client or server version baseline.
 
 [upstream]: https://github.com/hindsightai/hindsight/tree/87be3538bf93d3377abdd0569407348da2f10f58/hindsight-integrations/openclaw
 
