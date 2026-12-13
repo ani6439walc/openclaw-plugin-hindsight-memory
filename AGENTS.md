@@ -2,8 +2,12 @@
 
 ## Upstream tracking & provenance
 
-This fork imports [Vectorize Hindsight's `hindsight-integrations/openclaw`][upstream],
-initially `@vectorize-io/hindsight-openclaw` `v0.13.0` in fork commit `3181a96`.
+The [upstream integration directory][upstream] for
+`@vectorize-io/hindsight-openclaw` `v0.13.0` is pinned to
+`87be3538bf93d3377abdd0569407348da2f10f58`.
+The fork's initial import commit is `3181a96`. It matches the contents of all
+43 upstream integration files and adds [LICENSE](LICENSE). Two shell scripts
+have different executable bits in the import.
 Preserve the Vectorize AI, Inc. MIT copyright notice in [LICENSE](LICENSE).
 `package.json` pins `@vectorize-io/hindsight-client` to `1.3.2`. The remote
 Hindsight Server must be at least `1.3.0` and have document text storage enabled.
@@ -17,7 +21,7 @@ Hindsight Server must be at least `1.3.0` and have document text storage enabled
 4. Update this guide's recorded upstream version or commit in the same change
    or PR. Update the README too wherever it records that baseline.
 
-[upstream]: https://github.com/vectorize-io/hindsight/tree/main/hindsight-integrations/openclaw
+[upstream]: https://github.com/hindsightai/hindsight/tree/87be3538bf93d3377abdd0569407348da2f10f58/hindsight-integrations/openclaw
 
 ## Runtime and configuration
 
