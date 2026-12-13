@@ -36,6 +36,11 @@ Keep the six root fields in `openclaw.plugin.json`, `src/types.ts`, `src/config.
 
 `src/bank-routing.ts` validates host-prepared audiences. `src/knowledge-tools.ts` registers local JSON schemas without contacting the server. Preserve `src/authority-guard.ts` checks on each HTTP attempt and before result release. Only full registrations own the shared v1 Context Engine contributor. Every registration must clean up on disposal. Operators provision banks on the server.
 
+`src/turn-context-registry.ts` shares the v1 registration contract with Context
+Engine and Skill Harness. Each contributor ID has a stack of active
+registrations. Disposal removes only the owning registration, so disposing a
+temporary instance restores the previous contributor if it is still registered.
+
 ## Verification
 
 Ubuntu CI runs Node 24.22.1 and 26.12.1. For local verification, run `pnpm format:check`. CI runs `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test`, `pnpm build`, and `pnpm test:plugin-loader` in order. The suite is serial and uses local fixtures. The build cleans `dist`. The compiled loader test checks hooks, service, disposal and tools against the manifest. The offline backfill CLI, integration-server suite and npm pack hooks were retired.
