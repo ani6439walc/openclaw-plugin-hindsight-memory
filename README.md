@@ -4,10 +4,12 @@ Biomimetic long-term memory for [OpenClaw](https://openclaw.ai) using [Hindsight
 
 ## This fork
 
-This repository contains only the OpenClaw integration from Vectorize's Hindsight
-monorepo, with automatic recall progress events for
+This fork started with [Vectorize Hindsight's `hindsight-integrations/openclaw`](https://github.com/vectorize-io/hindsight/tree/main/hindsight-integrations/openclaw),
+imported as `@vectorize-io/hindsight-openclaw` `v0.13.0` in fork commit `3181a96`.
+It adds automatic recall progress events for
 [discord-activity](https://github.com/ani6439walc/openclaw-plugin-discord-activity).
-This fork connects to a separately operated Hindsight HTTP server (1.3.0 or later, with document text storage enabled) using the upstream TypeScript client.
+It uses `@vectorize-io/hindsight-client` `1.3.2` to connect to a separately
+operated Hindsight Server `1.3.0` or later with document text storage enabled.
 Original code is copyright Vectorize AI, Inc., licensed under [MIT](LICENSE).
 
 The package name is `hindsight-memory`; the OpenClaw plugin ID is

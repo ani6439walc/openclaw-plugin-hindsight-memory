@@ -1,5 +1,24 @@
 # Hindsight Memory contributor guide
 
+## Upstream tracking & provenance
+
+This fork imports [Vectorize Hindsight's `hindsight-integrations/openclaw`][upstream],
+initially `@vectorize-io/hindsight-openclaw` `v0.13.0` in fork commit `3181a96`.
+Preserve the Vectorize AI, Inc. MIT copyright notice in [LICENSE](LICENSE).
+`package.json` pins `@vectorize-io/hindsight-client` to `1.3.2`. The remote
+Hindsight Server must be at least `1.3.0` and have document text storage enabled.
+
+1. On each OpenClaw or Hindsight Memory upgrade, check `vectorize-io/hindsight`
+   `hindsight-integrations/openclaw` and `@vectorize-io/hindsight-client` for new
+   versions or commits.
+2. Review any updates against the recorded baseline using commit diffs or
+   changelogs.
+3. Port any new behavior or fixes this fork needs.
+4. Update this guide's recorded upstream version or commit in the same change
+   or PR. Update the README too wherever it records that baseline.
+
+[upstream]: https://github.com/vectorize-io/hindsight/tree/main/hindsight-integrations/openclaw
+
 ## Runtime and configuration
 
 Keep the six root fields in `openclaw.plugin.json`, `src/types.ts`, `src/config.ts` and the README aligned. The strict schema rejects removed fields, including `bank.granularity`. Treat `bank.agentMap` as a trust boundary. All sessions of agents mapped to one bank share its history and new retain writes. For mixed private/shared use, leave the agent unmapped or split it into agents mapped to distinct banks. All automatic recall (hook and Context Engine), automatic retain (including session end), and manual tools must call `resolveMemoryBank` before memory I/O. Unmapped sessions require a valid host-prepared `memoryAudience`. Use the encoded agent ID for owner-private access and the prepared session key for conversation isolation, including inherited conversations. Skip unidentified calls and reject malformed or mismatched audiences even for mapped agents. `bank.defaultId` remains accepted for configuration compatibility. Recall uses user and assistant messages and built-in preambles. Retention uses structured blocks, built-in extraction guidance and source `openclaw`. Logging exposes only `level`. See the README migration list when changing deployment config.
