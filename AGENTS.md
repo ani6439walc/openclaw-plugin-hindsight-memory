@@ -1,5 +1,33 @@
 # Hindsight Memory contributor guide
 
+## Upstream tracking & provenance
+
+The [upstream integration directory][upstream] for
+`@vectorize-io/hindsight-openclaw` `v0.13.0` is pinned to
+`87be3538bf93d3377abdd0569407348da2f10f58`.
+The fork's initial import commit is `3181a96`. It matches the contents of all
+43 upstream integration files and adds [LICENSE](LICENSE). Two shell scripts
+have different executable bits in the import.
+Preserve the Vectorize AI, Inc. MIT copyright notice in [LICENSE](LICENSE).
+`package.json` pins `@vectorize-io/hindsight-client` to `1.3.2`. The remote
+Hindsight Server must be at least `1.3.0` and have document text storage enabled.
+
+- **Last reviewed upstream commit**: `87be3538bf93d3377abdd0569407348da2f10f58`
+
+1. On each OpenClaw or Hindsight Memory upgrade, check `vectorize-io/hindsight`
+   `hindsight-integrations/openclaw` and `@vectorize-io/hindsight-client` for new
+   versions or commits.
+2. Review any updates against the **last reviewed upstream commit** (and the
+   pinned `@vectorize-io/hindsight-client` version) using commit diffs or
+   changelogs.
+3. Port any new behavior or fixes this fork needs.
+4. Keep the historical upstream and fork import SHAs fixed; update the **last
+   reviewed upstream commit** (and `@vectorize-io/hindsight-client` version, if
+   changed) in this guide in the same change or PR. Update the README too
+   wherever it records the client or server version baseline.
+
+[upstream]: https://github.com/hindsightai/hindsight/tree/87be3538bf93d3377abdd0569407348da2f10f58/hindsight-integrations/openclaw
+
 ## Runtime and configuration
 
 Keep the six root fields in `openclaw.plugin.json`, `src/types.ts`, `src/config.ts` and the README aligned. The strict schema rejects removed fields, including `bank.granularity`. Treat `bank.agentMap` as a trust boundary. All sessions of agents mapped to one bank share its history and new retain writes. For mixed private/shared use, leave the agent unmapped or split it into agents mapped to distinct banks. All automatic recall (hook and Context Engine), automatic retain (including session end), and manual tools must call `resolveMemoryBank` before memory I/O. Unmapped sessions require a valid host-prepared `memoryAudience`. Use the encoded agent ID for owner-private access and the prepared session key for conversation isolation, including inherited conversations. Skip unidentified calls and reject malformed or mismatched audiences even for mapped agents. `bank.defaultId` remains accepted for configuration compatibility. Recall uses user and assistant messages and built-in preambles. Retention uses structured blocks, built-in extraction guidance and source `openclaw`. Logging exposes only `level`. See the README migration list when changing deployment config.
