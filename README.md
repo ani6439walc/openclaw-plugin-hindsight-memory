@@ -14,6 +14,9 @@ The fork adds automatic recall progress events for
 [discord-activity](https://github.com/ani6439walc/openclaw-plugin-discord-activity).
 It uses `@vectorize-io/hindsight-client` `1.3.2` to connect to a separately
 operated Hindsight Server `1.3.0` or later with document text storage enabled.
+The upstream integration was last reviewed at [`11f9503cc3`](https://github.com/vectorize-io/hindsight/commit/11f9503cc3)
+on 2026-12-15. See [upstream tracking](AGENTS.md#upstream-tracking--provenance)
+for the ported fixes and review decisions.
 Original code is copyright Vectorize AI, Inc., licensed under [MIT](LICENSE).
 
 The package name is `hindsight-memory`; the OpenClaw plugin ID is
@@ -22,7 +25,7 @@ alongside it. This README does not assume the fork is published to npm.
 
 ## Quick Start
 
-Requires OpenClaw `2026.12.10`, Node.js `>=24.16.0 <25 || >=26.1.0`,
+Requires OpenClaw `2026.12.11`, Node.js `>=24.16.0 <25 || >=26.1.0`,
 and `pnpm@12.15.0` (matching `package.json`).
 
 Build and check the package:
@@ -338,11 +341,11 @@ Each retained user message preserves the `sender` object from its own leading Op
 
 Built-in OpenClaw extraction guidance is sent separately from the transcript content and gives Hindsight's extraction LLM interpretation guidance for the retained document. The default distinguishes per-message speaker attribution from document-level routing metadata, explains that assistant-role first-person statements belong to the AI assistant, and prevents bank IDs or tags from being treated as the discussed project. Document-level `sender_id`, channel and provider values remain routing metadata; they do not identify every speaker in an appended conversation document.
 
-Recall queries and retained transcripts strip complete Context Engine, Hindsight Memory, Skill Harness and native Active Memory injection blocks, including legacy memory tags. Standalone Context Engine messages are excluded from retention windows in every mode. Structured retention handles wrappers split across text blocks while preserving other block order. Messages containing only injected context are omitted. This cleanup affects the plugin's query and retention copies; it does not rewrite OpenClaw session history or the main model's input.
+Recall queries and retained transcripts strip complete Context Engine, Hindsight Memory, Skill Harness and native Active Memory injection blocks, including legacy memory tags. Host plugin steering messages are excluded from recall context, retained transcripts and turn counts. Standalone Context Engine messages are excluded from retention windows in every mode. Structured retention handles wrappers split across text blocks while preserving other block order. Messages containing only injected context are omitted. This cleanup affects the plugin's query and retention copies; it does not rewrite OpenClaw session history or the main model's input.
 
 ## OpenClaw compatibility
 
-This fork builds against the official OpenClaw `2026.12.10` SDK and declares that
+This fork builds against the official OpenClaw `2026.12.11` SDK and declares that
 exact peer dependency. Older hosts are not supported by this release.
 
 The entry uses `definePluginEntry` from `openclaw/plugin-sdk/plugin-entry` and
@@ -352,6 +355,9 @@ resolved `api.pluginConfig`; SDK imports use focused public subpaths.
 - `before_prompt_build` uses `currentUserMessage` when supplied. An explicit
   empty string skips recall, including image-only requests; it never falls back
   to history. The prepared prompt is used only when the harness omits the field.
+  The hook has a budget of `recall.timeoutMs` plus 5,000 ms by default. The
+  host's `plugins.entries.hindsight-memory.hooks.timeouts.before_prompt_build`
+  takes precedence, followed by the entry's `hooks.timeoutMs`.
 - `agent_end` captures turns at the configured retention cadence. `session_end`
   first requires an authorized bank route. OpenClaw's current `session_end` context
   omits `memoryAudience`, so an unmapped agent skips the tail before reading it.

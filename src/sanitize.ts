@@ -668,7 +668,6 @@ function isInternalProvenance(prov: InputProvenance | undefined): boolean {
   if (!prov) return false;
   return (
     prov.kind === "inter_session" ||
-    prov.kind === "internal_system" ||
     prov.sourceChannel === "internal" ||
     prov.sourceRole === "subagent" ||
     prov.sourceTool === "subagent_settle" ||
@@ -684,7 +683,10 @@ export function isInterSessionInternalEvent(
   ctx?: PluginHookAgentContext,
 ): boolean {
   if (ctx?.trigger === "subagent") return true;
-  return isInternalProvenance(ctx?.inputProvenance);
+  return (
+    ctx?.inputProvenance?.kind === "internal_system" ||
+    isInternalProvenance(ctx?.inputProvenance)
+  );
 }
 
 /**
@@ -744,6 +746,19 @@ export function isOpenClawTurnContextMessage(
   return remainder !== text && !remainder.trim();
 }
 
+function isPluginSteeringMessage(message: unknown): boolean {
+  const metadata = message as { __openclaw?: { pluginSteering?: unknown } };
+  return metadata?.__openclaw?.pluginSteering !== undefined;
+}
+
+/**
+ * Drop host plugin messages injected into an active turn. Genuine requests may
+ * carry display: false or internal_system provenance.
+ */
+export function withoutPluginSteering<T>(messages: T[]): T[] {
+  return messages.filter((message) => !isPluginSteeringMessage(message));
+}
+
 /**
  * Determine whether a message initiates an actual user turn (as opposed to
  * synthetic messages like tool results or mid-turn continuation prompts
@@ -754,6 +769,7 @@ export function isUserTurnInitiator(
 ): boolean {
   if (!msg || msg.role !== "user") return false;
   if (
+    isPluginSteeringMessage(msg) ||
     isContinuationRetryPromptMessage(msg) ||
     isOpenClawTurnContextMessage(msg)
   )
@@ -853,6 +869,7 @@ export function filterInternalAndOperationalTurns<T extends OpenClawMessage>(
   let hasGenuineUser = false;
   for (const msg of messages) {
     if (
+      isPluginSteeringMessage(msg) ||
       isContinuationRetryPromptMessage(msg) ||
       isOpenClawTurnContextMessage(msg)
     ) {
@@ -896,14 +913,17 @@ export function sliceLastTurnsByUserBoundary(
     return false;
   }
 
+  const conversation = alreadyFiltered
+    ? messages
+    : withoutPluginSteering(messages);
   let userTurnsSeen = 0;
   let startIndex = -1;
 
-  for (let i = messages.length - 1; i >= 0; i--) {
+  for (let i = conversation.length - 1; i >= 0; i--) {
+    const message = conversation[i];
     if (
-      messages[i]?.role === "user" &&
-      hasRealTextContent(messages[i]) &&
-      (alreadyFiltered || !isInternalOrOperationalTurnMessage(messages[i]))
+      hasRealTextContent(message) &&
+      (alreadyFiltered || !isInternalOrOperationalTurnMessage(message))
     ) {
       userTurnsSeen += 1;
       if (userTurnsSeen >= turns) {
@@ -914,8 +934,8 @@ export function sliceLastTurnsByUserBoundary(
   }
 
   if (startIndex === -1) {
-    return messages;
+    return conversation;
   }
 
-  return messages.slice(startIndex);
+  return conversation.slice(startIndex);
 }

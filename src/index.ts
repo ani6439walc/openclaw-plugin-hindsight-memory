@@ -1,5 +1,5 @@
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import type { OpenClawPluginApi } from "./types.js";
+import type { OpenClawPluginApi, PluginHookHandler } from "./types.js";
 import {
   getOrCreateTurnContextRegistry,
   hashTurnPrompt,
@@ -25,7 +25,7 @@ function registerPlugin(api: OpenClawPluginApi) {
   }
   const lifecycle = new ClientLifecycle(pluginConfig);
   const outbox = new RetainOutbox(lifecycle);
-  const { prepareHindsightTurnContext, clear } = createRecall(
+  const { hookTimeoutMs, prepareHindsightTurnContext, clear } = createRecall(
     api,
     pluginConfig,
     lifecycle,
@@ -158,7 +158,10 @@ function registerPlugin(api: OpenClawPluginApi) {
       stop();
     },
   });
-  api.on("before_prompt_build", async (event, ctx) => {
+  const beforePromptBuild: PluginHookHandler<"before_prompt_build"> = async (
+    event,
+    ctx,
+  ) => {
     if (usesContextEngine) {
       const attempted = getOrCreateTurnContextRegistry().wasAttempted({
         contributorId: "hindsight-memory",
@@ -198,6 +201,9 @@ function registerPlugin(api: OpenClawPluginApi) {
     const contextMessage = prepared?.ephemeralContext;
     if (!contextMessage) return;
     return { prependContext: contextMessage };
+  };
+  api.on("before_prompt_build", beforePromptBuild, {
+    timeoutMs: hookTimeoutMs,
   });
   registerKnowledgeTools(api, pluginConfig);
   registerContributor();

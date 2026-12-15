@@ -46,6 +46,7 @@ import {
   type RecallDecisionResult,
 } from "./recall-decision-gate.js";
 type PreparedRecall = { contextMessage: string; itemsCount: number };
+const RECALL_HOOK_TIMEOUT_MARGIN_MS = 5_000;
 const RAW_RECALL_PREAMBLE =
   "Retrieved memories from past conversations. Use only the entries that help answer the current request.";
 const SUMMARY_RECALL_PREAMBLE = "Selected memories from past conversations.";
@@ -168,6 +169,8 @@ export function createRecall(
   const skipRecallPatterns = compileSessionPatterns(
     pluginConfig.recall.skipSessions,
   );
+  const hookTimeoutMs =
+    pluginConfig.recall.timeoutMs + RECALL_HOOK_TIMEOUT_MARGIN_MS;
   const inflightRecalls = new Map<string, Promise<RecallResponse>>();
   const recallResultByRunId = new Map<string, PreparedRecall | null>();
   async function prepareHindsightTurnContext(
@@ -184,7 +187,9 @@ export function createRecall(
     const hookStarted = performance.now();
     const settings = api.config.plugins?.entries?.["hindsight-memory"]?.hooks;
     const configuredBudgetMs =
-      settings?.timeouts?.before_prompt_build ?? settings?.timeoutMs ?? 15_000;
+      settings?.timeouts?.before_prompt_build ??
+      settings?.timeoutMs ??
+      hookTimeoutMs;
     const budgetMs = Math.min(
       request?.budgetMs ?? configuredBudgetMs,
       configuredBudgetMs,
@@ -692,6 +697,7 @@ ${memoriesFormatted}
     }
   }
   return {
+    hookTimeoutMs,
     prepareHindsightTurnContext,
     clear() {
       inflightRecalls.clear();
