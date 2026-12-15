@@ -24,6 +24,23 @@ const messages = [
   { role: "user", content: "Remember that the project launch is on Friday." },
   { role: "assistant", content: "I will remember the Friday launch date." },
 ];
+const markedSteering = {
+  role: "user",
+  content: "Advisor requested another search.",
+  display: false,
+  provenance: { kind: "internal_system", sourceTool: "plugin:advisor" },
+  __openclaw: { pluginSteering: { pluginId: "advisor" } },
+};
+const hiddenRequest = {
+  role: "user",
+  content: "Check the project timeline.",
+  display: false,
+};
+const scheduledRequest = {
+  role: "user",
+  content: "Summarize the launch plan.",
+  inputProvenance: { kind: "internal_system", sourceTool: "cron" },
+};
 const agentContext: PluginHookAgentContext = {
   agentId: "main",
   sessionKey: "agent:main:telegram:direct:contract-user",
@@ -101,6 +118,7 @@ describe("official OpenClaw plugin contracts", () => {
       debug: (...args: unknown[]) => logs.push(args.map(String).join(" ")),
     };
     let service!: Service;
+    let promptHookTimeoutMs: number | undefined;
     const api: Partial<OpenClawPluginApi> = {
       config: {},
       pluginConfig: {
@@ -140,8 +158,11 @@ describe("official OpenClaw plugin contracts", () => {
         };
         services.push(service);
       },
-      on(name, handler) {
+      on(name, handler, options) {
         hooks.set(name, handler);
+        if (name === "before_prompt_build") {
+          promptHookTimeoutMs = options?.timeoutMs;
+        }
       },
       logger,
     };
@@ -151,6 +172,7 @@ describe("official OpenClaw plugin contracts", () => {
       getPluginConfig: (await import("./config.js")).getPluginConfig,
       api,
       service,
+      promptHookTimeoutMs,
       queuePath,
       logs,
       hook<K extends HookName>(name: K): PluginHookHandler<K> {
@@ -180,6 +202,17 @@ describe("official OpenClaw plugin contracts", () => {
       }),
     );
   });
+
+  it.each([
+    [undefined, 15_000],
+    [25_000, 30_000],
+  ])(
+    "registers a prompt hook budget for recall.timeoutMs=%s",
+    async (timeoutMs, expectedBudgetMs) => {
+      const fixture = await register({ recall: { timeoutMs } });
+      expect(fixture.promptHookTimeoutMs).toBe(expectedBudgetMs);
+    },
+  );
 
   it("uses the host-resolved pluginConfig rather than raw root configuration", async () => {
     const { api, getPluginConfig } = await register({
@@ -274,6 +307,79 @@ describe("official OpenClaw plugin contracts", () => {
     ]);
   });
 
+  it("preserves genuine recall context across a plugin steering message", async () => {
+    const fixture = await register({ recall: { contextTurns: 4 } });
+    await fixture.service.start();
+    const recall = vi
+      .spyOn(HindsightClient.prototype, "recall")
+      .mockResolvedValue({ results: [] });
+    const currentUserMessage = "What did we decide about the launch?";
+    await fixture.hook("before_prompt_build")(
+      {
+        currentUserMessage,
+        prompt: currentUserMessage,
+        messages: [
+          messages[0],
+          hiddenRequest,
+          scheduledRequest,
+          markedSteering,
+          messages[1],
+          { role: "user", content: currentUserMessage },
+        ],
+      },
+      agentContext,
+    );
+    expect(recall).toHaveBeenCalledOnce();
+    expect(recall.mock.calls[0][1]).toBe(
+      [
+        "Prior context:",
+        [
+          "user: " + messages[0].content,
+          "user: " + hiddenRequest.content,
+          "user: " + scheduledRequest.content,
+          "assistant: " + messages[1].content,
+        ].join("\n"),
+        currentUserMessage,
+      ].join("\n\n"),
+    );
+  });
+
+  it.each([
+    [1, [scheduledRequest.content, messages[1].content]],
+    [2, [hiddenRequest.content, scheduledRequest.content, messages[1].content]],
+  ])(
+    "retains the last %i genuine turns around plugin steering",
+    async (everyNTurns, expected) => {
+      const fixture = await register({ retain: { everyNTurns } });
+      if (everyNTurns > 1) {
+        await fixture.hook("agent_end")(
+          { success: true, messages: [hiddenRequest] },
+          agentContext,
+        );
+      }
+      await fixture.hook("agent_end")(
+        {
+          success: true,
+          messages: [
+            hiddenRequest,
+            scheduledRequest,
+            markedSteering,
+            messages[1],
+          ],
+        },
+        agentContext,
+      );
+      const queued = fixture.queued();
+      expect(queued).toHaveLength(1);
+      const transcript = JSON.parse(queued[0].content);
+      expect(
+        transcript.map(
+          (message: { content: { text: string }[] }) => message.content[0].text,
+        ),
+      ).toEqual(expected);
+    },
+  );
+
   it("falls back to the prompt only when currentUserMessage is omitted", async () => {
     const fixture = await register({ retain: { skipSessions: ["**"] } });
     await fixture.service.start();
@@ -322,11 +428,12 @@ describe("official OpenClaw plugin contracts", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it("flushes a transcript reader's tail without requiring a JSONL file", async () => {
+  it("flushes a transcript reader's tail without counting plugin steering as a turn", async () => {
     const fixture = await pendingTail();
+    const tailMessages = [messages[0], markedSteering, messages[1]];
     const readTail = vi.fn<TranscriptReader["readTail"]>().mockResolvedValue({
-      messages,
-      totalMessages: messages.length,
+      messages: tailMessages,
+      totalMessages: tailMessages.length,
       truncated: false,
     });
     await fixture.hook("session_end")(sessionEvent, {
@@ -344,6 +451,7 @@ describe("official OpenClaw plugin contracts", () => {
         content: expect.stringContaining("project launch is on Friday"),
       }),
     ]);
+    expect(fixture.queued()[0].content).not.toContain(markedSteering.content);
     expect(fetch).not.toHaveBeenCalled();
   });
 

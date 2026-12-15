@@ -22,6 +22,7 @@ import {
   isUserTurnInitiator,
   isOpenClawTurnContextMessage,
   sliceLastTurnsByUserBoundary,
+  withoutPluginSteering,
 } from "./sanitize.js";
 import { randomUUID } from "node:crypto";
 import * as log from "./logger.js";
@@ -135,11 +136,13 @@ export function registerRetainHooks(
           log.warn("session_end transcript tail truncated by host limits");
       }
 
-      if (!Array.isArray(eventMessages) || eventMessages.length === 0) {
+      const messages = Array.isArray(eventMessages)
+        ? withoutPluginSteering(eventMessages as OpenClawMessage[])
+        : [];
+      if (messages.length === 0) {
         debug("[Hindsight Hook] No messages in event, skipping retention");
         return;
       }
-      const messages = eventMessages as OpenClawMessage[];
 
       if (!force) {
         const lastUserMsg = [...messages].reverse().find(isUserTurnInitiator);
@@ -153,8 +156,7 @@ export function registerRetainHooks(
       }
 
       // Chunked retention: skip non-Nth turns and use a sliding window when firing
-      const allMessages = messages;
-      let messagesToRetain = allMessages;
+      let messagesToRetain = messages;
       let retainFullWindow = false;
 
       // session_end uses its captured count; successors own separate cadence.
@@ -183,7 +185,7 @@ export function registerRetainHooks(
           const overlapTurns = pluginConfig.retain.overlapTurns;
           const windowTurns = unretainedTurns + overlapTurns;
           messagesToRetain = sliceLastTurnsByUserBoundary(
-            allMessages,
+            messages,
             windowTurns,
           );
           retainFullWindow = true;
@@ -206,7 +208,7 @@ export function registerRetainHooks(
           const overlapTurns = pluginConfig.retain.overlapTurns;
           const windowTurns = retainEveryN + overlapTurns;
           messagesToRetain = sliceLastTurnsByUserBoundary(
-            allMessages,
+            messages,
             windowTurns,
           );
           retainFullWindow = true;

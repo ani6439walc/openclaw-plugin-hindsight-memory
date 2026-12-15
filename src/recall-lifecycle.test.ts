@@ -170,23 +170,27 @@ describe("automatic recall service lifecycle", () => {
     evaluate?: DecisionRuntimeV1["evaluate"],
     options: Pick<
       NonNullable<PluginConfig["recall"]>,
-      "contextTurns" | "roles"
+      "contextTurns" | "timeoutMs"
     > & {
       hookTimeoutMs?: number;
+      defaultHookTimeoutMs?: number;
     } = {},
   ) {
-    const { hookTimeoutMs, ...recallContext } = options;
+    const { hookTimeoutMs, defaultHookTimeoutMs, ...recallContext } = options;
     await service.stop();
     api = {
       ...api,
       config:
-        hookTimeoutMs === undefined
+        hookTimeoutMs === undefined && defaultHookTimeoutMs === undefined
           ? {}
           : {
               plugins: {
                 entries: {
                   "hindsight-memory": {
-                    hooks: { timeouts: { before_prompt_build: hookTimeoutMs } },
+                    hooks: {
+                      timeoutMs: defaultHookTimeoutMs,
+                      timeouts: { before_prompt_build: hookTimeoutMs },
+                    },
                   },
                 },
               },
@@ -864,7 +868,17 @@ describe("automatic recall service lifecycle", () => {
       { role: "assistant", content: "Internal reply" },
       { role: "user", content: "A new session was started via /new." },
       { role: "assistant", content: "Operational reply" },
-      { role: "user", content: "Most recent prior question" },
+      {
+        role: "user",
+        content: "Most recent prior question",
+        display: false,
+        provenance: { kind: "internal_system", sourceTool: "cron" },
+      },
+      {
+        role: "user",
+        content: "Exclude this steer from Decision evidence",
+        __openclaw: { pluginSteering: {} },
+      },
       { role: "assistant", content: "Most recent prior reply" },
       {
         role: "user",
@@ -1173,6 +1187,35 @@ describe("automatic recall service lifecycle", () => {
       }),
     ]);
   });
+
+  it.each([
+    { expectedMs: 14_000 },
+    { defaultHookTimeoutMs: 18_000, expectedMs: 2_000 },
+    { defaultHookTimeoutMs: 18_000, hookTimeoutMs: 20_000, expectedMs: 4_000 },
+  ])(
+    "uses a hook budget with $expectedMs ms left after 16 seconds",
+    async ({ expectedMs, ...hostTimeouts }) => {
+      const evaluate = vi
+        .fn<DecisionRuntimeV1["evaluate"]>()
+        .mockResolvedValue(
+          decisionAnswer({ type: "boolean", probabilityTrue: 1 }),
+        );
+      const recall = await configureDecision(
+        { enabled: true, timeoutMs: 30_000 },
+        evaluate,
+        {
+          ...hostTimeouts,
+          timeoutMs: 25_000,
+        },
+      );
+      vi.spyOn(performance, "now")
+        .mockReturnValue(16_000)
+        .mockReturnValueOnce(0);
+      await runDecisionTurn("What did we decide?");
+      expect(evaluate.mock.lastCall?.[1].timeoutMs).toBe(expectedMs);
+      expect(recall).toHaveBeenCalledOnce();
+    },
+  );
 
   it("does not start Decision when the hook budget is already exhausted", async () => {
     const evaluate = vi.fn<DecisionRuntimeV1["evaluate"]>();
