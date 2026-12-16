@@ -14,8 +14,9 @@ The fork adds automatic recall progress events for
 [discord-activity](https://github.com/ani6439walc/openclaw-plugin-discord-activity).
 It uses `@vectorize-io/hindsight-client` `1.3.2` to connect to a separately
 operated Hindsight Server `1.3.0` or later with document text storage enabled.
-The upstream integration was last reviewed at [`11f9503cc3`](https://github.com/vectorize-io/hindsight/commit/11f9503cc3)
-on 2026-12-15. See [upstream tracking](AGENTS.md#upstream-tracking--provenance)
+The upstream integration was reviewed at [`7595feb9bf`](https://github.com/vectorize-io/hindsight/commit/7595feb9bf)
+on 2026-12-16. The `v1.3.0` integration release updates the version and
+changelog. See [upstream tracking](AGENTS.md#upstream-tracking--provenance)
 for the ported fixes and review decisions.
 Original code is copyright Vectorize AI, Inc., licensed under [MIT](LICENSE).
 
@@ -25,7 +26,7 @@ alongside it. This README does not assume the fork is published to npm.
 
 ## Quick Start
 
-Requires OpenClaw `2026.12.11`, Node.js `>=24.16.0 <25 || >=26.1.0`,
+Requires OpenClaw `2026.12.12`, Node.js `>=24.16.0 <25 || >=26.1.0`,
 and `pnpm@12.15.0` (matching `package.json`).
 
 Build and check the package:
@@ -345,7 +346,7 @@ Recall queries and retained transcripts strip complete Context Engine, Hindsight
 
 ## OpenClaw compatibility
 
-This fork builds against the official OpenClaw `2026.12.11` SDK and declares that
+This fork builds against the official OpenClaw `2026.12.12` SDK and declares that
 exact peer dependency. Older hosts are not supported by this release.
 
 The entry uses `definePluginEntry` from `openclaw/plugin-sdk/plugin-entry` and
