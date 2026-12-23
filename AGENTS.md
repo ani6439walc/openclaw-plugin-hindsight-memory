@@ -40,7 +40,7 @@ Hindsight Server must be at least `1.3.0` and have document text storage enabled
 
 ## Runtime and configuration
 
-Build and test against the exact OpenClaw SDK version `2026.12.15`.
+Build and test against the exact OpenClaw SDK version `2026.12.18`.
 
 Keep the six root fields in `openclaw.plugin.json`, `src/types.ts`, `src/config.ts` and the README aligned. The strict schema rejects removed fields, including `bank.granularity`. Treat `bank.agentMap` as a trust boundary. All sessions of agents mapped to one bank share its history and new retain writes. For mixed private/shared use, leave the agent unmapped or split it into agents mapped to distinct banks. All automatic recall (hook and Context Engine), automatic retain (including session end), and manual tools must call `resolveMemoryBank` before memory I/O. Unmapped sessions require a valid host-prepared `memoryAudience`. Use the encoded agent ID for owner-private access and the prepared session key for conversation isolation, including inherited conversations. Skip unidentified calls and reject malformed or mismatched audiences even for mapped agents. `bank.defaultId` remains accepted for configuration compatibility. Recall uses user and assistant messages and built-in preambles. Retention uses structured blocks, built-in extraction guidance and source `openclaw`. Logging exposes only `level`. See the README migration list when changing deployment config.
 
