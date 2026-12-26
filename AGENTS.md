@@ -9,10 +9,10 @@ The fork's initial import commit is `3181a96`. It matches the contents of all
 43 upstream integration files and adds [LICENSE](LICENSE). Two shell scripts
 have different executable bits in the import.
 Preserve the Vectorize AI, Inc. MIT copyright notice in [LICENSE](LICENSE).
-`package.json` pins `@vectorize-io/hindsight-client` to `1.3.3`. The remote
+`package.json` pins `@vectorize-io/hindsight-client` to `1.4.1`. The remote
 Hindsight Server must be at least `1.3.0` and have document text storage enabled.
 
-- **Last reviewed upstream commit** — [`4a32ba1d73`][upstream-reviewed] updates Vite for the OpenClaw integration. The changes since `11f9503cc3` cover the `v1.3.0` release metadata, a blog post, and the Vite update. The client pin is `@vectorize-io/hindsight-client@1.3.3`.
+- **Last reviewed upstream commit** — [`4a32ba1d73`][upstream-reviewed] updates Vite for the OpenClaw integration. The 2026-12-17 commit changes only the Vite dev dependency in `hindsight-integrations/openclaw`. Integration runtime code is identical to the `v1.3.0` baseline. The client pin matches the Hindsight 1.4.1 release.
 - Ported [#7483 (`b14b59ccd1`)][upstream-steering] to exclude plugin steering before recall, retention and turn counting. Ported [#7485 (`be2e51aeeb`)][upstream-timeout] to give the prompt hook a budget based on the configured recall deadline.
 - [#7487 (`11f9503cc3`)][upstream-client-lifecycle] addresses upstream's global client handle. This fork uses registration-owned client lifecycles, `registrationMode`, and a stacked turn-context registry so temporary registrations preserve active contributors.
 - [#7489 (`c26c27f549`)][upstream-reset] changes document identity at session reset. This fork uses its existing per-session rotation policy, including `retain.documentRotation: "weekly"`.
@@ -40,7 +40,7 @@ Hindsight Server must be at least `1.3.0` and have document text storage enabled
 
 ## Runtime and configuration
 
-Build and test against the exact OpenClaw SDK version `2026.12.18`.
+Build and test against the exact OpenClaw SDK version `2026.12.21`.
 
 Keep the six root fields in `openclaw.plugin.json`, `src/types.ts`, `src/config.ts` and the README aligned. The strict schema rejects removed fields, including `bank.granularity`. Treat `bank.agentMap` as a trust boundary. All sessions of agents mapped to one bank share its history and new retain writes. For mixed private/shared use, leave the agent unmapped or split it into agents mapped to distinct banks. All automatic recall (hook and Context Engine), automatic retain (including session end), and manual tools must call `resolveMemoryBank` before memory I/O. Unmapped sessions require a valid host-prepared `memoryAudience`. Use the encoded agent ID for owner-private access and the prepared session key for conversation isolation, including inherited conversations. Skip unidentified calls and reject malformed or mismatched audiences even for mapped agents. `bank.defaultId` remains accepted for configuration compatibility. Recall uses user and assistant messages and built-in preambles. Retention uses structured blocks, built-in extraction guidance and source `openclaw`. Logging exposes only `level`. See the README migration list when changing deployment config.
 
