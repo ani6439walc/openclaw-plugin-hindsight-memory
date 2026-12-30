@@ -1879,4 +1879,49 @@ describe("automatic recall service lifecycle", () => {
     );
     expect(recall).toHaveBeenCalledTimes(3);
   });
+
+  it("folds near-duplicate memories before topK so a later distinct result is injected", async () => {
+    await service.stop();
+    api = {
+      ...api,
+      pluginConfig: {
+        ...api.pluginConfig,
+        recall: { ...api.pluginConfig?.recall, topK: 3 },
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    const shared =
+      "主人核准 OpenClaw 監控腳本在指標過期超過十五分鐘時必須明確回報警告不可以靜默顯示綠色這是同一事件的長期規則需要保留在記憶裡供後續召回使用";
+    const distinct =
+      "proxmox pve cluster quorum depends on corosync ring0 and fences a lost node after the token timeout on the dedicated cluster network";
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        { id: "world", text: shared, type: "world" },
+        {
+          id: "observation",
+          text: `觀察到${shared} OBS_ONLY_MARKER`,
+          type: "observation",
+        },
+        {
+          id: "experience",
+          text: `經驗紀錄${shared} EXP_ONLY_MARKER`,
+          type: "experience",
+        },
+        { id: "rule", text: distinct, type: "observation" },
+      ],
+    } as never);
+    const block = (await run())?.prependContext ?? "";
+    expect(block).toContain(shared);
+    expect(block).toContain(distinct);
+    expect(block).not.toContain("OBS_ONLY_MARKER");
+    expect(block).not.toContain("EXP_ONLY_MARKER");
+    expect(emit.mock.calls.map(([event]) => event.data)).toContainEqual(
+      expect.objectContaining({
+        kind: "hindsight-memory.recall",
+        state: "completed",
+        resultCount: 2,
+      }),
+    );
+  });
 });
