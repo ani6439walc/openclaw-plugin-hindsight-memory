@@ -138,6 +138,49 @@ describe("deduplicateRecallResults", () => {
     expect(balanced.map((item) => item.id)).toEqual(["open", "balanced"]);
   });
 
+  it("keeps punctuation inside a markdown destination and still folds a bare twin", () => {
+    const query = deduplicateRecallResults([
+      {
+        id: "ready",
+        text: `${ENGLISH} [a](https://example.com/search?q=ready)`,
+      },
+      {
+        id: "ready-q",
+        text: `${ENGLISH} [a](https://example.com/search?q=ready?)`,
+      },
+    ]);
+    expect(query.map((item) => item.id)).toEqual(["ready", "ready-q"]);
+
+    const folded = deduplicateRecallResults([
+      { id: "bare", text: `${ENGLISH} https://example.com/runbook` },
+      {
+        id: "markdown",
+        text: `${ENGLISH} [runbook](https://example.com/runbook)`,
+      },
+    ]);
+    expect(folded.map((item) => item.id)).toEqual(["bare"]);
+
+    const destination = deduplicateRecallResults([
+      {
+        id: "plain",
+        text: `${ENGLISH} [wiki](https://en.wikipedia.org/wiki/Foo_(bar))`,
+      },
+      {
+        id: "query",
+        text: `${ENGLISH} [wiki](https://en.wikipedia.org/wiki/Foo_(bar)?)`,
+      },
+      {
+        id: "dot",
+        text: `${ENGLISH} [wiki](https://en.wikipedia.org/wiki/Foo_(bar).)`,
+      },
+    ]);
+    expect(destination.map((item) => item.id)).toEqual([
+      "plain",
+      "query",
+      "dot",
+    ]);
+  });
+
   it("keeps an empty list, a single item, and items with missing or empty text", () => {
     expect(deduplicateRecallResults([])).toEqual([]);
     expect(deduplicateRecallResults(undefined)).toEqual([]);

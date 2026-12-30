@@ -49,19 +49,47 @@ function trimUrlCandidate(raw: string): string {
 }
 
 function canonicalUrl(raw: string): string {
-  const trimmed = trimUrlCandidate(raw);
   try {
-    const url = new URL(trimmed);
-    return `${url.protocol}//${url.host.toLowerCase()}${url.pathname}${url.search}${url.hash}`;
+    const url = new URL(raw);
+    let canonical = `${url.protocol}//${url.host.toLowerCase()}${url.pathname}${url.search}${url.hash}`;
+    // WHATWG serialization drops a trailing empty "?". Keep it when the
+    // caller already decided it belongs to the URL, as in a Markdown destination.
+    if (raw.endsWith("?") && !canonical.endsWith("?")) canonical += "?";
+    return canonical;
   } catch {
-    return trimmed.toLowerCase();
+    return raw.toLowerCase();
   }
+}
+
+// `](url)`, `](<url>)`, and `<url>` end at their closer. Punctuation inside
+// that destination is part of the URL. Bare prose URLs still lose a trailing
+// unmatched `)` and prose punctuation.
+function markdownDestination(text: string, start: number): string | undefined {
+  if (text[start - 1] === "<") {
+    const close = text.indexOf(">", start);
+    if (close > start) return text.slice(start, close);
+    return;
+  }
+  if (text.slice(Math.max(0, start - 2), start) !== "](") return;
+  let balance = 1;
+  for (let index = start; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "(") balance += 1;
+    else if (char === ")") {
+      balance -= 1;
+      if (balance === 0) return text.slice(start, index);
+    }
+  }
+  return;
 }
 
 function extractUrls(text: string): Set<string> {
   const urls = new Set<string>();
-  for (const match of text.matchAll(URL_PATTERN))
-    urls.add(canonicalUrl(match[0]));
+  for (const match of text.matchAll(URL_PATTERN)) {
+    const start = match.index ?? 0;
+    const raw = markdownDestination(text, start) ?? trimUrlCandidate(match[0]);
+    if (raw) urls.add(canonicalUrl(raw));
+  }
   return urls;
 }
 
