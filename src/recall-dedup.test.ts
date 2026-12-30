@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   RECALL_DEDUP_SCAN_LIMIT,
+  RECALL_DEDUP_TEXT_CHARS,
   deduplicateRecallResults,
 } from "./recall-dedup.js";
 
@@ -97,6 +98,44 @@ describe("deduplicateRecallResults", () => {
         (item) => item.id,
       ),
     ).toEqual(["with-url", "other-url"]);
+  });
+
+  it("keeps a URL whose hyphen is erased by text normalization", () => {
+    const results = deduplicateRecallResults([
+      { id: "hyphen", text: `${ENGLISH} https://example.com/runbook-v2` },
+      { id: "plain", text: `${ENGLISH} https://example.com/runbookv2` },
+    ]);
+    expect(results.map((item) => item.id)).toEqual(["hyphen", "plain"]);
+  });
+
+  it("keeps oversized text when a distinct URL sits past the scan cap", () => {
+    const prefix = "m".repeat(RECALL_DEDUP_TEXT_CHARS);
+    const results = deduplicateRecallResults([
+      { id: "one", text: `${prefix} https://example.com/one` },
+      { id: "two", text: `${prefix} https://example.com/two` },
+    ]);
+    expect(results.map((item) => item.id)).toEqual(["one", "two"]);
+    expect(results[0]?.text.length).toBeGreaterThan(RECALL_DEDUP_TEXT_CHARS);
+  });
+
+  it("treats a markdown-wrapped URL as the bare URL and keeps balanced parentheses", () => {
+    const wrapped = deduplicateRecallResults([
+      { id: "bare", text: `${ENGLISH} https://example.com/a` },
+      { id: "markdown", text: `${ENGLISH} [doc](https://example.com/a).` },
+    ]);
+    expect(wrapped.map((item) => item.id)).toEqual(["bare"]);
+
+    const balanced = deduplicateRecallResults([
+      {
+        id: "open",
+        text: `${ENGLISH} https://en.wikipedia.org/wiki/Foo_(bar`,
+      },
+      {
+        id: "balanced",
+        text: `${ENGLISH} https://en.wikipedia.org/wiki/Foo_(bar)`,
+      },
+    ]);
+    expect(balanced.map((item) => item.id)).toEqual(["open", "balanced"]);
   });
 
   it("keeps an empty list, a single item, and items with missing or empty text", () => {

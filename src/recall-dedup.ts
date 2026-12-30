@@ -2,7 +2,7 @@
 // preserved. Only the first scan window is compared; anything past it is
 // appended unchanged so a later topK slice can still fill from the tail.
 export const RECALL_DEDUP_SCAN_LIMIT = 64;
-const TEXT_CHARS = 1_500;
+export const RECALL_DEDUP_TEXT_CHARS = 1_500;
 const MIN_SUBSTRING_CHARS = 24;
 const MIN_WORD_CHARS = 2;
 
@@ -27,8 +27,29 @@ function stripLeadingTimestamp(value: string): string {
   return stripped.length > 0 ? stripped : value;
 }
 
+function trimUrlCandidate(raw: string): string {
+  let end = raw.length;
+  while (end > 0) {
+    const last = raw[end - 1] ?? "";
+    if (/[.,;:!?'"\]}>]/.test(last)) {
+      end -= 1;
+      continue;
+    }
+    if (last !== ")") break;
+    let balance = 0;
+    for (let index = 0; index < end; index += 1) {
+      const char = raw[index];
+      if (char === "(") balance += 1;
+      else if (char === ")") balance -= 1;
+    }
+    if (balance >= 0) break;
+    end -= 1;
+  }
+  return raw.slice(0, end);
+}
+
 function canonicalUrl(raw: string): string {
-  const trimmed = raw.replace(/[.,;:!?)]}>'"]+$/g, "");
+  const trimmed = trimUrlCandidate(raw);
   try {
     const url = new URL(trimmed);
     return `${url.protocol}//${url.host.toLowerCase()}${url.pathname}${url.search}${url.hash}`;
@@ -45,7 +66,7 @@ function extractUrls(text: string): Set<string> {
 }
 
 function profileText(text: string): TextProfile {
-  const sliced = text.slice(0, TEXT_CHARS);
+  const sliced = text.slice(0, RECALL_DEDUP_TEXT_CHARS);
   const source = stripLeadingTimestamp(sliced).toLowerCase();
   let norm = "";
   const features = new Set<string>();
@@ -87,15 +108,21 @@ function jaccardAtLeast(left: Set<string>, right: Set<string>): boolean {
   return union > 0 && intersection * 5 >= union * 3;
 }
 
-function introducesUrl(candidate: Set<string>, kept: Set<string>): boolean {
-  for (const url of candidate) if (!kept.has(url)) return true;
+function hasUrlAbsentFromKept(
+  urls: Set<string>,
+  kept: readonly TextProfile[],
+): boolean {
+  if (urls.size === 0) return false;
+  const seen = new Set<string>();
+  for (const profile of kept) {
+    for (const url of profile.urls) seen.add(url);
+  }
+  for (const url of urls) if (!seen.has(url)) return true;
   return false;
 }
 
 function isNearDuplicate(candidate: TextProfile, kept: TextProfile): boolean {
   if (candidate.norm === kept.norm) return true;
-  // A new http(s) URL must survive both the substring and Jaccard rules.
-  if (introducesUrl(candidate.urls, kept.urls)) return false;
   const minLength = Math.min(candidate.norm.length, kept.norm.length);
   if (
     minLength >= MIN_SUBSTRING_CHARS &&
@@ -127,6 +154,16 @@ export function deduplicateRecallResults<T>(
       continue;
     }
     const profile = profileText(text);
+    // A URL past the scanned prefix, or any canonical URL not already kept,
+    // must win before equality, substring, and Jaccard.
+    if (
+      text.length > RECALL_DEDUP_TEXT_CHARS ||
+      hasUrlAbsentFromKept(profile.urls, profiles)
+    ) {
+      kept.push(item);
+      profiles.push(profile);
+      continue;
+    }
     const duplicate = profiles.some((prior) => isNearDuplicate(profile, prior));
     if (duplicate) continue;
     kept.push(item);
