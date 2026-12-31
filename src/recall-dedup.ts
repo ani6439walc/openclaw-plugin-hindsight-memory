@@ -8,8 +8,6 @@ const MIN_WORD_CHARS = 2;
 
 const LEADING_TIMESTAMP =
   /^(?:[[(]\s*)?(?:\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?|\d{4}年\d{1,2}月\d{1,2}日(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?)(?:\s*[\])])?\s*/i;
-const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/gi;
-
 interface TextProfile {
   norm: string;
   features: Set<string>;
@@ -61,34 +59,46 @@ function canonicalUrl(raw: string): string {
   }
 }
 
-// `](url)`, `](<url>)`, and `<url>` end at their closer. Punctuation inside
-// that destination is part of the URL. Bare prose URLs still lose a trailing
-// unmatched `)` and prose punctuation.
-function markdownDestination(text: string, start: number): string | undefined {
+// A `](url)` destination ends at ASCII whitespace (so `"title"`, `'title'`,
+// and `(title)` stay out of the URL) or at the matching `)`. `](<url>)` and
+// `<url>` end at `>`. Punctuation inside that span is kept. The scan resumes
+// after each span, so `[a](url1)/[b](url2)` yields both URLs.
+function urlSpan(text: string, start: number): { raw: string; end: number } {
   if (text[start - 1] === "<") {
     const close = text.indexOf(">", start);
-    if (close > start) return text.slice(start, close);
-    return;
+    if (close > start) return { raw: text.slice(start, close), end: close + 1 };
   }
-  if (text.slice(Math.max(0, start - 2), start) !== "](") return;
-  let balance = 1;
-  for (let index = start; index < text.length; index += 1) {
-    const char = text[index];
-    if (char === "(") balance += 1;
-    else if (char === ")") {
-      balance -= 1;
-      if (balance === 0) return text.slice(start, index);
+  if (text.slice(Math.max(0, start - 2), start) === "](") {
+    let balance = 1;
+    for (let index = start; index < text.length; index += 1) {
+      const char = text[index] ?? "";
+      if (char === " " || char === "\t" || char === "\n" || char === "\r") {
+        return { raw: text.slice(start, index), end: index };
+      }
+      if (char === "(") balance += 1;
+      else if (char === ")") {
+        balance -= 1;
+        if (balance === 0) {
+          return { raw: text.slice(start, index), end: index + 1 };
+        }
+      }
     }
+    return { raw: text.slice(start), end: text.length };
   }
-  return;
+  const token = /^[^\s<>"'`]*/.exec(text.slice(start))?.[0] ?? "";
+  return { raw: trimUrlCandidate(token), end: start + token.length };
 }
 
 function extractUrls(text: string): Set<string> {
   const urls = new Set<string>();
-  for (const match of text.matchAll(URL_PATTERN)) {
-    const start = match.index ?? 0;
-    const raw = markdownDestination(text, start) ?? trimUrlCandidate(match[0]);
-    if (raw) urls.add(canonicalUrl(raw));
+  let cursor = 0;
+  while (cursor < text.length) {
+    const found = /https?:\/\//i.exec(text.slice(cursor));
+    if (!found) break;
+    const start = cursor + found.index;
+    const span = urlSpan(text, start);
+    if (span.raw) urls.add(canonicalUrl(span.raw));
+    cursor = span.end > start ? span.end : start + 1;
   }
   return urls;
 }

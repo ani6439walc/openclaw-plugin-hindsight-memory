@@ -181,6 +181,43 @@ describe("deduplicateRecallResults", () => {
     ]);
   });
 
+  it("drops an optional markdown title and keeps each adjacent link", () => {
+    for (const title of ['"Operations"', "'Operations'", "(Operations)"]) {
+      const titled = deduplicateRecallResults([
+        { id: "bare", text: `${ENGLISH} https://example.test/runbook` },
+        {
+          id: "titled",
+          text: `${ENGLISH} [Runbook](https://example.test/runbook ${title})`,
+        },
+      ]);
+      expect(titled.map((item) => item.id)).toEqual(["bare"]);
+    }
+
+    const angled = deduplicateRecallResults([
+      {
+        id: "plain",
+        text: `${ENGLISH} [Runbook](https://example.test/runbook?q=1?)`,
+      },
+      {
+        id: "angle",
+        text: `${ENGLISH} [Runbook](<https://example.test/runbook?q=1?> "Ops")`,
+      },
+    ]);
+    expect(angled.map((item) => item.id)).toEqual(["plain"]);
+
+    const adjacent = deduplicateRecallResults([
+      {
+        id: "hyphen",
+        text: `${ENGLISH} [a](https://example.test/a)/[b](https://example.test/runbook-v2)`,
+      },
+      {
+        id: "plain",
+        text: `${ENGLISH} [a](https://example.test/a)/[b](https://example.test/runbookv2)`,
+      },
+    ]);
+    expect(adjacent.map((item) => item.id)).toEqual(["hyphen", "plain"]);
+  });
+
   it("keeps an empty list, a single item, and items with missing or empty text", () => {
     expect(deduplicateRecallResults([])).toEqual([]);
     expect(deduplicateRecallResults(undefined)).toEqual([]);
