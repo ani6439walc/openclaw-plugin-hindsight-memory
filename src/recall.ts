@@ -37,6 +37,7 @@ import { verbose as debug } from "./logger.js";
 import * as log from "./logger.js";
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { recallDates } from "./recall-dates.js";
+import { deduplicateRecallResults } from "./recall-dedup.js";
 import {
   DECISION_CONTEXT_MAX_CHARS,
   DECISION_CONTEXT_MAX_TOTAL_CHARS,
@@ -567,9 +568,12 @@ export function createRecall(
         return null;
       }
 
+      // Fold near-duplicates before the topK cap so a repeated world,
+      // observation, and experience cannot crowd out a later distinct result.
+      const folded = deduplicateRecallResults(response.results);
       const results = pluginConfig.recall.topK
-        ? response.results.slice(0, pluginConfig.recall.topK)
-        : response.results;
+        ? folded.slice(0, pluginConfig.recall.topK)
+        : folded;
 
       finishStage({
         state: "completed",
