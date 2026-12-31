@@ -13,6 +13,7 @@ import {
   isSemanticNearDuplicateCandidate,
   type DeduplicateRecallResult,
   type HardGuardBlockReason,
+  type HardGuardDecision,
   type HardGuardReason,
   type RecallDedupStats,
 } from "./recall-dedup.js";
@@ -70,6 +71,11 @@ export type SemanticDedupFailureReason =
 
 export type SemanticDedupVerdict = "equivalent" | "supersedes" | "keep_both";
 
+export type TrueHardGuardBlockReason = Exclude<
+  HardGuardBlockReason,
+  "unverifiable_difference"
+>;
+
 export interface SemanticDedupTokenUsage {
   inputTokens: number;
   outputTokens: number;
@@ -84,14 +90,22 @@ export interface SemanticDedupSamplingDenominator {
 
 /**
  * Low-cardinality, de-identified P2 telemetry for bounded semantic dedup.
- * Never includes raw memory text, queries, bank IDs, or raw error strings.
+ * Telemetry logs never include raw memory text, queries, bank IDs, or raw error
+ * strings (note: the configured OpenClaw Decision Runtime receives candidate
+ * pair text during evaluation, including in shadow mode).
  * Un-annotated runtime metrics are never labeled as precision/recall/false-merge rates.
  */
 export interface SemanticDedupTelemetry {
   mode: SemanticDedupMode;
   candidates: number;
-  hardGuardProtected: number;
+  /** Total items protected by P0 (includes both true hard-blocks and unverifiable_difference). */
+  p0Protected: number;
+  /** True non-overridable P0 hard-blocks only (excludes unverifiable_difference). */
+  hardGuardBlocked: number;
+  /** Full P0 protectedByReason breakdown (includes unverifiable_difference). */
   protectedByReason: Partial<Record<HardGuardBlockReason, number>>;
+  /** Breakdown of true non-overridable P0 hard-blocks only. */
+  hardGuardBlockedByReason: Partial<Record<TrueHardGuardBlockReason, number>>;
   semanticEvaluated: number;
   semanticFolded: number;
   shadowWouldFold: number;
@@ -269,28 +283,58 @@ function extractTokenUsage(
   };
 }
 
-/**
- * Evaluate a single candidate pair through the P0 -> P1a hierarchy.
- *
- * P0 deterministic hard-guard ALWAYS runs first on the raw texts and CANNOT be
- * overridden by the semantic Decision Runtime under any circumstances.
- * Every runtime error, timeout, abort, low confidence, or invalid output fails
- * closed and keeps both items.
- */
-export async function evaluateSemanticNearDuplicatePair(
+function isTrueHardBlockReason(
+  reason: HardGuardBlockReason,
+): reason is TrueHardGuardBlockReason {
+  return reason !== "unverifiable_difference";
+}
+
+function extractHardBlockBreakdown(
+  protectedByReason: Partial<Record<HardGuardBlockReason, number>>,
+): {
+  hardGuardBlocked: number;
+  hardGuardBlockedByReason: Partial<Record<TrueHardGuardBlockReason, number>>;
+} {
+  let hardGuardBlocked = 0;
+  const hardGuardBlockedByReason: Partial<
+    Record<TrueHardGuardBlockReason, number>
+  > = {};
+  for (const [key, value] of Object.entries(protectedByReason)) {
+    const reason = key as HardGuardBlockReason;
+    if (
+      typeof value === "number" &&
+      value > 0 &&
+      isTrueHardBlockReason(reason)
+    ) {
+      hardGuardBlocked += value;
+      hardGuardBlockedByReason[reason] = value;
+    }
+  }
+  return { hardGuardBlocked, hardGuardBlockedByReason };
+}
+
+interface InternalPairEvalOptions {
+  decisions?: DecisionRuntimeV1;
+  agentId?: string;
+  threshold: number;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  assertCurrent?: () => void;
+  /** Optional pre-evaluated P0 guard to avoid repeating P0 profiling. */
+  preEvaluatedGuard?: HardGuardDecision;
+  /** Optional monotonic total pass deadline (performance.now() ms). */
+  passDeadlineMs?: number;
+}
+
+async function evaluateSemanticPairInternal(
   higherRankText: string,
   lowerRankText: string,
-  options: {
-    decisions?: DecisionRuntimeV1;
-    agentId?: string;
-    threshold: number;
-    timeoutMs: number;
-    signal?: AbortSignal;
-    assertCurrent?: () => void;
-  },
+  options: InternalPairEvalOptions,
 ): Promise<SemanticDedupPairOutcome> {
   // P0 hard-guard is supreme and non-overridable.
-  const guard = evaluateHardGuard(higherRankText, lowerRankText);
+  const guard =
+    options.preEvaluatedGuard ??
+    evaluateHardGuard(higherRankText, lowerRankText);
   if (guard.allowFold) {
     return {
       status: "p0_allow",
@@ -334,7 +378,11 @@ export async function evaluateSemanticNearDuplicatePair(
     };
   }
 
-  if (options.timeoutMs <= 0) {
+  if (
+    options.timeoutMs <= 0 ||
+    (options.passDeadlineMs !== undefined &&
+      performance.now() >= options.passDeadlineMs)
+  ) {
     return {
       status: "fail_closed",
       allowFold: false,
@@ -455,6 +503,16 @@ export async function evaluateSemanticNearDuplicatePair(
   }
 
   const latencyMs = elapsedMs();
+  if (options.signal?.aborted || authority.signal.aborted) {
+    return {
+      status: "fail_closed",
+      allowFold: false,
+      hardBlocked: false,
+      failureReason: "aborted",
+      latencyMs,
+      tokenUsage: null,
+    };
+  }
   try {
     assertCurrent?.();
   } catch {
@@ -463,6 +521,20 @@ export async function evaluateSemanticNearDuplicatePair(
       allowFold: false,
       hardBlocked: false,
       failureReason: "aborted",
+      latencyMs,
+      tokenUsage: null,
+    };
+  }
+
+  if (
+    options.passDeadlineMs !== undefined &&
+    performance.now() >= options.passDeadlineMs
+  ) {
+    return {
+      status: "fail_closed",
+      allowFold: false,
+      hardBlocked: false,
+      failureReason: "budget_exceeded",
       latencyMs,
       tokenUsage: null,
     };
@@ -563,14 +635,40 @@ export async function evaluateSemanticNearDuplicatePair(
 }
 
 /**
+ * Evaluate a single candidate pair through the P0 -> P1a hierarchy.
+ *
+ * P0 deterministic hard-guard ALWAYS runs first on the raw texts and CANNOT be
+ * overridden by the semantic Decision Runtime under any circumstances.
+ * Every runtime error, timeout, abort, low confidence, or invalid output fails
+ * closed and keeps both items.
+ */
+export async function evaluateSemanticNearDuplicatePair(
+  higherRankText: string,
+  lowerRankText: string,
+  options: {
+    decisions?: DecisionRuntimeV1;
+    agentId?: string;
+    threshold: number;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    assertCurrent?: () => void;
+  },
+): Promise<SemanticDedupPairOutcome> {
+  return evaluateSemanticPairInternal(higherRankText, lowerRankText, options);
+}
+
+/**
  * Run P0 deterministic hard-guard dedup followed by bounded P1a semantic
  * near-duplicate judgment via OpenClaw Decision Runtime.
  *
- * - In `shadow` mode: never alters the P0 baseline result list while emitting
- *   complete de-identified P2 telemetry and shadow divergence counts.
- * - In `active` mode: folds only pairs that pass BOTH P0 hard-guard AND P1a
- *   semantic judgment (confidence >= threshold), preserving rank order and
- *   allowing downstream `topK` backfill.
+ * - Captures ONE monotonic deadline before profiling and stops scanning
+ *   immediately upon budget expiry or cancellation, vetoing any late fold.
+ * - Cross-checks candidate `C` against ALL currently-kept earlier items before
+ *   allowing any semantic fold: if ANY kept earlier item is P0 hard-blocked
+ *   with `C`, folding `C` is vetoed.
+ * - Uses identical `foldedIndices` simulation in both `shadow` and `active`
+ *   modes so both evaluate the exact same pairs and spend `maxPairs`
+ *   identically; only `active` mode filters the returned result array.
  * - Never mutates the input array or the memory bank.
  */
 export async function deduplicateRecallResultsSemantic<T>(
@@ -578,16 +676,28 @@ export async function deduplicateRecallResultsSemantic<T>(
   options: SemanticDedupOptions<T>,
 ): Promise<SemanticDedupResult<T>> {
   const startedAt = performance.now();
-  const p0 = options.p0Baseline ?? deduplicateRecallResultsWithStats(results);
-  const mode = options.config.mode;
-  const failuresOrTimeouts = emptyFailureCounts();
   const effectiveTotalBudgetMs = Math.min(
     options.config.totalBudgetMs,
     options.totalBudgetMs ?? options.config.totalBudgetMs,
   );
+  const deadlineMs = startedAt + effectiveTotalBudgetMs;
+  const isExpired = () => performance.now() >= deadlineMs;
+
+  const p0 = options.p0Baseline ?? deduplicateRecallResultsWithStats(results);
+  const mode = options.config.mode;
+  const failuresOrTimeouts = emptyFailureCounts();
+  const protectedByReason: Partial<Record<HardGuardBlockReason, number>> = {
+    ...p0.stats.protectedByReason,
+  };
+  const {
+    hardGuardBlocked: initialHardGuardBlocked,
+    hardGuardBlockedByReason,
+  } = extractHardBlockBreakdown(protectedByReason);
+  let hardGuardBlocked = initialHardGuardBlocked;
 
   const p0Items = p0.results;
   const scanLimit = Math.min(p0Items.length, RECALL_DEDUP_SCAN_LIMIT);
+  // Shared hypothetical fold set used identically in BOTH shadow and active modes.
   const foldedIndices = new Set<number>();
   const pairLatenciesMs: number[] = [];
 
@@ -599,12 +709,51 @@ export async function deduplicateRecallResultsSemantic<T>(
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
   let hasTokenUsage = false;
-  let aborted = options.signal?.aborted === true;
+  let stopped = false;
+
   const runtimeAvailable =
     typeof options.decisions?.evaluate === "function" &&
     Boolean(options.agentId);
 
-  for (let candidateIdx = 1; candidateIdx < scanLimit; candidateIdx += 1) {
+  const checkAbortOrAuthority = (): boolean => {
+    if (options.signal?.aborted) return true;
+    try {
+      options.assertCurrent?.();
+      return false;
+    } catch {
+      return true;
+    }
+  };
+
+  // Check abort / total deadline BEFORE scanning or profiling pairs.
+  if (scanLimit > 1) {
+    if (checkAbortOrAuthority()) {
+      failuresOrTimeouts.aborted += 1;
+      skippedByBudget += 1;
+      stopped = true;
+    } else if (isExpired()) {
+      failuresOrTimeouts.budget_exceeded += 1;
+      skippedByBudget += 1;
+      stopped = true;
+    }
+  }
+
+  outer: for (
+    let candidateIdx = 1;
+    !stopped && candidateIdx < scanLimit;
+    candidateIdx += 1
+  ) {
+    if (checkAbortOrAuthority()) {
+      failuresOrTimeouts.aborted += 1;
+      skippedByBudget += 1;
+      break outer;
+    }
+    if (isExpired()) {
+      failuresOrTimeouts.budget_exceeded += 1;
+      skippedByBudget += 1;
+      break outer;
+    }
+
     const candidateText = readText(p0Items[candidateIdx]);
     if (
       candidateText === undefined ||
@@ -613,56 +762,112 @@ export async function deduplicateRecallResultsSemantic<T>(
       continue;
     }
 
+    // Pre-evaluate P0 hard-guard against ALL currently-kept earlier items.
+    // If ANY kept earlier item is P0 hard-blocked with candidate `C`, VETO
+    // folding `C` entirely so an alternate match (e.g. `A/C`) cannot discard
+    // evidence protected against `B`.
+    let vetoedByHardGuardReason: TrueHardGuardBlockReason | undefined;
+    const candidatePairs: Array<{
+      keptIdx: number;
+      keptText: string;
+      guard: HardGuardDecision;
+    }> = [];
+
     for (let keptIdx = 0; keptIdx < candidateIdx; keptIdx += 1) {
-      if (mode === "active" && foldedIndices.has(keptIdx)) continue;
+      if (foldedIndices.has(keptIdx)) continue;
+      if (checkAbortOrAuthority()) {
+        failuresOrTimeouts.aborted += 1;
+        skippedByBudget += 1;
+        stopped = true;
+        break outer;
+      }
+      if (isExpired()) {
+        failuresOrTimeouts.budget_exceeded += 1;
+        skippedByBudget += 1;
+        stopped = true;
+        break outer;
+      }
+
       const keptText = readText(p0Items[keptIdx]);
       if (keptText === undefined || keptText.length > RECALL_DEDUP_TEXT_CHARS) {
         continue;
       }
 
-      // P0 hard-guard runs FIRST on raw text and CANNOT be overridden.
       const guard = evaluateHardGuard(keptText, candidateText);
-      if (guard.allowFold || guard.hardBlocked) continue;
+      if (guard.hardBlocked) {
+        if (
+          vetoedByHardGuardReason === undefined &&
+          isTrueHardBlockReason(guard.reason as HardGuardBlockReason)
+        ) {
+          vetoedByHardGuardReason = guard.reason as TrueHardGuardBlockReason;
+        }
+        break;
+      }
+      if (guard.allowFold) continue;
 
-      // Jaccard / substring containment is used ONLY to pick candidates.
-      if (!isSemanticNearDuplicateCandidate(keptText, candidateText)) continue;
+      if (isSemanticNearDuplicateCandidate(keptText, candidateText)) {
+        candidatePairs.push({ keptIdx, keptText, guard });
+      }
+    }
 
-      eligiblePairs += 1;
+    if (vetoedByHardGuardReason !== undefined) {
+      // Ensure cross-item P0 hard-block vetoes are visible in true hard-block telemetry
+      // when P0 had not already counted this candidate as hard-blocked.
+      if (
+        p0.stats.protected === 0 ||
+        hardGuardBlockedByReason[vetoedByHardGuardReason] === undefined
+      ) {
+        hardGuardBlocked += 1;
+        hardGuardBlockedByReason[vetoedByHardGuardReason] =
+          (hardGuardBlockedByReason[vetoedByHardGuardReason] ?? 0) + 1;
+      }
+      continue;
+    }
 
-      if (aborted || options.signal?.aborted) {
-        aborted = true;
+    for (const pair of candidatePairs) {
+      if (checkAbortOrAuthority()) {
         failuresOrTimeouts.aborted += 1;
         skippedByBudget += 1;
-        continue;
+        stopped = true;
+        break outer;
       }
+      if (isExpired()) {
+        failuresOrTimeouts.budget_exceeded += 1;
+        skippedByBudget += 1;
+        stopped = true;
+        break outer;
+      }
+
+      eligiblePairs += 1;
 
       if (!runtimeAvailable) {
         failuresOrTimeouts.unavailable += 1;
         skippedByBudget += 1;
-        continue;
+        stopped = true;
+        break outer;
       }
 
       if (evaluatedPairs >= options.config.maxPairs) {
         failuresOrTimeouts.budget_exceeded += 1;
         skippedByBudget += 1;
-        continue;
+        stopped = true;
+        break outer;
       }
 
-      const remainingTotalMs = Math.floor(
-        effectiveTotalBudgetMs - (performance.now() - startedAt),
-      );
+      const remainingTotalMs = Math.floor(deadlineMs - performance.now());
       if (remainingTotalMs <= 0) {
         failuresOrTimeouts.budget_exceeded += 1;
         skippedByBudget += 1;
-        continue;
+        stopped = true;
+        break outer;
       }
 
       const pairTimeoutMs = Math.min(
         options.config.timeoutMs,
         remainingTotalMs,
       );
-      const outcome = await evaluateSemanticNearDuplicatePair(
-        keptText,
+      const outcome = await evaluateSemanticPairInternal(
+        pair.keptText,
         candidateText,
         {
           decisions: options.decisions,
@@ -671,6 +876,8 @@ export async function deduplicateRecallResultsSemantic<T>(
           timeoutMs: pairTimeoutMs,
           signal: options.signal,
           assertCurrent: options.assertCurrent,
+          preEvaluatedGuard: pair.guard,
+          passDeadlineMs: deadlineMs,
         },
       );
 
@@ -688,20 +895,37 @@ export async function deduplicateRecallResultsSemantic<T>(
         totalOutputTokens += outcome.tokenUsage.outputTokens;
       }
 
+      // Veto late approval if abort/authority or monotonic deadline elapsed.
       if (outcome.status === "fold") {
+        if (checkAbortOrAuthority()) {
+          failuresOrTimeouts.aborted += 1;
+          stopped = true;
+          break outer;
+        }
+        if (isExpired()) {
+          failuresOrTimeouts.budget_exceeded += 1;
+          stopped = true;
+          break outer;
+        }
+
+        // Identical simulation state in BOTH shadow and active modes.
+        foldedIndices.add(candidateIdx);
         if (mode === "shadow") {
           shadowWouldFold += 1;
         } else {
           semanticFolded += 1;
-          foldedIndices.add(candidateIdx);
         }
         break;
       }
 
       if (outcome.status === "fail_closed") {
         failuresOrTimeouts[outcome.failureReason] += 1;
-        if (outcome.failureReason === "aborted") {
-          aborted = true;
+        if (
+          outcome.failureReason === "aborted" ||
+          outcome.failureReason === "budget_exceeded"
+        ) {
+          stopped = true;
+          break outer;
         }
       }
     }
@@ -719,8 +943,10 @@ export async function deduplicateRecallResultsSemantic<T>(
   const telemetry: SemanticDedupTelemetry = {
     mode,
     candidates: p0.stats.candidates + eligiblePairs,
-    hardGuardProtected: p0.stats.protected,
-    protectedByReason: { ...p0.stats.protectedByReason },
+    p0Protected: p0.stats.protected,
+    hardGuardBlocked,
+    protectedByReason,
+    hardGuardBlockedByReason,
     semanticEvaluated: evaluatedPairs,
     semanticFolded,
     shadowWouldFold,

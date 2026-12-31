@@ -2016,15 +2016,99 @@ describe("automatic recall service lifecycle", () => {
     expect(block).toContain(paraphraseA);
     expect(block).toContain(paraphraseB);
     expect(block).not.toContain(distinct);
+    await vi.waitFor(() => {
+      const telemetryLine = debugLogs.find((line) =>
+        line.includes("Recall semantic dedup:"),
+      );
+      expect(telemetryLine).toBeDefined();
+      expect(telemetryLine).toContain('"mode":"shadow"');
+      expect(telemetryLine).toContain('"shadowWouldFold":1');
+      expect(telemetryLine).toContain('"semanticFolded":0');
+      expect(telemetryLine).not.toContain("手沖黑咖啡");
+    });
     expect(evaluate).toHaveBeenCalledTimes(1);
-    const telemetryLine = debugLogs.find((line) =>
-      line.includes("Recall semantic dedup:"),
+  });
+
+  it("keeps shadow semantic dedup completely off the output-critical path when summaries are enabled", async () => {
+    await service.stop();
+    const debugLogs: string[] = [];
+    const pendingShadow = deferred<DecisionOutcome>();
+    const evaluate = vi.fn(() => pendingShadow.promise);
+    summarize.mockResolvedValueOnce(
+      "- Owner brews pour-over black coffee every morning [memory:m1]",
     );
-    expect(telemetryLine).toBeDefined();
-    expect(telemetryLine).toContain('"mode":"shadow"');
-    expect(telemetryLine).toContain('"shadowWouldFold":1');
-    expect(telemetryLine).toContain('"semanticFolded":0');
-    expect(telemetryLine).not.toContain("手沖黑咖啡");
+    api = {
+      ...api,
+      runtime: { decisions: { evaluate } as DecisionRuntimeV1 },
+      pluginConfig: {
+        ...api.pluginConfig,
+        logging: { level: "debug" },
+        recall: {
+          ...api.pluginConfig?.recall,
+          topK: 2,
+          summary: { enabled: true },
+          semanticDedup: {
+            enabled: true,
+            mode: "shadow",
+            timeoutMs: 5000,
+            totalBudgetMs: 5000,
+          },
+        },
+      },
+      logger: {
+        info: (message: string) => debugLogs.push(message),
+        warn: () => {},
+        error: () => {},
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    const paraphraseA = "主人每天早晨都會喝手沖黑咖啡來提神醒腦";
+    const paraphraseB = "使用者每天早晨都會喝手沖黑咖啡幫助提神";
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        { id: "m1", text: paraphraseA, type: "observation" },
+        { id: "m2", text: paraphraseB, type: "observation" },
+      ],
+    } as never);
+
+    // Hook MUST return the summarized output immediately while shadow judge is still pending!
+    const block = (await run())?.prependContext ?? "";
+    expect(block).toContain("Selected memories from past conversations.");
+    expect(block).toContain(
+      "Owner brews pour-over black coffee every morning [memory:m1]",
+    );
+    expect(block).not.toContain(paraphraseB);
+    expect(summarize).toHaveBeenCalledTimes(1);
+
+    // Resolve delayed shadow judge after hook completion and confirm de-identified telemetry logs cleanly.
+    pendingShadow.resolve({
+      status: "ok",
+      result: {
+        model: "fixture",
+        answers: {
+          semantic_near_duplicate: {
+            type: "choice",
+            choice: "equivalent",
+            probabilities: { equivalent: 0.96 },
+            confidence: 0.96,
+          },
+        },
+      },
+      provenance: {
+        providerId: "fixture",
+        rubricVersion: "1",
+        runtimeGeneration: "fixture",
+      },
+    });
+    await vi.waitFor(() => {
+      const telemetryLine = debugLogs.find((line) =>
+        line.includes("Recall semantic dedup:"),
+      );
+      expect(telemetryLine).toBeDefined();
+      expect(telemetryLine).toContain('"mode":"shadow"');
+      expect(telemetryLine).toContain('"shadowWouldFold":1');
+    });
   });
 
   it("folds approved semantic duplicates in active mode and backfills topK while leaving needs_memory_recall unchanged", async () => {

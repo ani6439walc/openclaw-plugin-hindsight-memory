@@ -242,37 +242,50 @@ layer is independent of `recall.decision` (`needs_memory_recall`) and never
 modifies the recall gate.
 
 **Non-overridable P0 > P1a hierarchy**: the deterministic P0 hard-guard
-(`evaluateHardGuard`) always runs first on raw memory text. Any pair blocked by
-P0 (`negation_or_auth_mismatch`, `url_or_path_mismatch`, `version_mismatch`,
+(`evaluateHardGuard`) always runs first on raw memory text against **all**
+currently-kept earlier items. Any candidate that is P0 hard-blocked
+(`negation_or_auth_mismatch`, `url_or_path_mismatch`, `version_mismatch`,
 `date_or_time_mismatch`, `numeric_or_unit_mismatch`,
-`subject_or_entity_mismatch`, `additive_info`, `oversized_text`) is **never**
-sent to or overridden by the semantic judge. Lexical similarity (Jaccard >= 0.25
-or normalized substring containment) is used only to select eligible candidate
-pairs from non-hard-blocked P0-kept items.
+`subject_or_entity_mismatch`, `additive_info`, `oversized_text`) against any
+kept earlier item is vetoed and **never** sent to or overridden by the semantic
+judge. Lexical similarity (Jaccard >= 0.25 or normalized substring containment)
+is used only to select eligible candidate pairs from non-hard-blocked P0-kept
+items.
 
-| Setting                              | Default    | Behavior                                                                                                                                                  |
-| ------------------------------------ | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `recall.semanticDedup.enabled`       | `false`    | Enable bounded semantic near-duplicate judgment after P0 hard-guard filtering.                                                                            |
-| `recall.semanticDedup.mode`          | `"shadow"` | `"shadow"` evaluates candidates and logs P2 telemetry without altering recalled output; `"active"` folds approved pairs before `recall.topK` backfill.    |
-| `recall.semanticDedup.threshold`     | `0.85`     | Minimum Decision confidence (`[0, 1]`) required to approve folding an `equivalent` or `supersedes` pair.                                                  |
-| `recall.semanticDedup.maxPairs`      | `4`        | Maximum candidate pairs evaluated per recall (`1` to `16`).                                                                                               |
-| `recall.semanticDedup.timeoutMs`     | `800`      | Per-pair Decision timeout in milliseconds (`100` to `10000`).                                                                                             |
-| `recall.semanticDedup.totalBudgetMs` | `1500`     | Total time budget in milliseconds per recall (`100` to `15000`), further capped by the remaining prompt hook budget (leaving a 250 ms completion margin). |
+| Setting                              | Default    | Behavior                                                                                                                                                                         |
+| ------------------------------------ | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `recall.semanticDedup.enabled`       | `false`    | Enable bounded semantic near-duplicate judgment after P0 hard-guard filtering.                                                                                                   |
+| `recall.semanticDedup.mode`          | `"shadow"` | `"shadow"` runs off the output-critical path (never blocks recall/summary or alters P0 output) and logs P2 telemetry; `"active"` folds approved pairs before `recall.topK`.      |
+| `recall.semanticDedup.threshold`     | `0.85`     | Minimum Decision confidence (`[0, 1]`) required to approve folding an `equivalent` or `supersedes` pair.                                                                         |
+| `recall.semanticDedup.maxPairs`      | `4`        | Maximum candidate pairs evaluated per recall (`1` to `16`).                                                                                                                      |
+| `recall.semanticDedup.timeoutMs`     | `800`      | Per-pair Decision timeout in milliseconds (`100` to `10000`).                                                                                                                    |
+| `recall.semanticDedup.totalBudgetMs` | `1500`     | Single monotonic total time budget in milliseconds per recall (`100` to `15000`); in `"active"` mode, further capped by remaining prompt hook budget (250 ms completion margin). |
 
-**Fail-closed guarantees**: every failure path — `timeout`, `unavailable`
+**Fail-closed & off-critical-path guarantees**: a single monotonic deadline is
+captured before profiling; expired or aborted passes stop scanning immediately
+and veto any late approval. Every failure path — `timeout`, `unavailable`
 (missing runtime or agent ID), `low_confidence`, `budget_exceeded` (`maxPairs`
 or `totalBudgetMs`), `aborted`, or `error` (thrown error or malformed answer) —
-always keeps both memories and increments a low-cardinality counter. Semantic
-dedup runs strictly within a single recall's authorized bank/audience and never
-mutates the input array or memory bank.
+always keeps both memories and increments a low-cardinality counter. Both
+`shadow` and `active` modes share identical hypothetical fold simulation state
+so they evaluate the exact same candidate pairs; in `shadow` mode, evaluation
+runs off the output-critical path after building the P0-only output/summary so
+a slow judge never deducts summary budget or triggers raw-memory fallback.
+Semantic dedup runs strictly within a single recall's authorized bank/audience
+and never mutates the input array or memory bank.
 
-**P2 telemetry (de-identified)**: logged at `debug` level with zero raw memory
-text, queries, or bank IDs: `mode`, `candidates`, `hardGuardProtected`,
-`protectedByReason`, `semanticEvaluated`, `semanticFolded`, `shadowWouldFold`,
-`divergenceVsBaseline`, `failuresOrTimeouts`, `latencyMs`, `latencyMsP50`,
-`latencyMsP95`, `tokenUsage` (`{ inputTokens, outputTokens }` when reported by
-Decision Runtime, else `null`), and `samplingDenominator` (`rawCount`,
-`eligiblePairs`, `evaluatedPairs`, `skippedByBudget`). Un-annotated runtime
+**P2 telemetry (de-identified logs)**: logged at `debug` level with zero raw
+memory text, queries, or bank IDs (note: the configured local OpenClaw Decision
+Runtime/provider still receives candidate pair text to perform semantic
+judgment, including in `shadow` mode): `mode`, `candidates`, `p0Protected`
+(total P0-protected items including `unverifiable_difference`),
+`hardGuardBlocked` (true non-overridable P0 hard-blocks only),
+`protectedByReason`, `hardGuardBlockedByReason`, `semanticEvaluated`,
+`semanticFolded`, `shadowWouldFold`, `divergenceVsBaseline`,
+`failuresOrTimeouts`, `latencyMs`, `latencyMsP50`, `latencyMsP95`,
+`tokenUsage` (`{ inputTokens, outputTokens }` when reported by Decision
+Runtime, else `null`), and `samplingDenominator` (`rawCount`, `eligiblePairs`,
+`evaluatedPairs`, `skippedByBudget`). Un-annotated runtime
 counters are never labeled as precision, recall, or false-merge rates.
 
 **Shadow graduation & immediate rollback**: start with `mode: "shadow"` and

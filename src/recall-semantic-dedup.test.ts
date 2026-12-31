@@ -299,14 +299,63 @@ describe("fail-closed paths", () => {
     });
     expect(out.results.map((r) => r.id)).toEqual(["1", "2", "3"]);
     expect(out.telemetry.semanticEvaluated).toBe(1);
-    expect(out.telemetry.samplingDenominator.eligiblePairs).toBeGreaterThan(1);
-    expect(out.telemetry.samplingDenominator.skippedByBudget).toBe(
-      out.telemetry.samplingDenominator.eligiblePairs - 1,
-    );
-    expect(out.telemetry.failuresOrTimeouts.budget_exceeded).toBe(
-      out.telemetry.samplingDenominator.skippedByBudget,
-    );
+    expect(out.telemetry.samplingDenominator.skippedByBudget).toBe(1);
+    expect(out.telemetry.failuresOrTimeouts.budget_exceeded).toBe(1);
     expect(decisions.evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops scanning immediately when totalBudgetMs expires mid-pass and vetoes late approvals", async () => {
+    const items = [
+      {
+        id: "1",
+        text: "the owner brews pour-over black coffee every morning",
+      },
+      {
+        id: "2",
+        text: "the user drinks black pour-over coffee each morning",
+      },
+      {
+        id: "3",
+        text: "the owner enjoys fresh black pour-over coffee in mornings",
+      },
+    ];
+
+    // (a) First pair consumes the entire totalBudgetMs -> second pair is never scanned/evaluated.
+    const slowKeepDecisions = makeMockDecisions(async () => {
+      await new Promise((r) => setTimeout(r, 35));
+      return choiceOutcome("keep_both", 0.95);
+    });
+    const midExpiry = await deduplicateRecallResultsSemantic(items, {
+      config: { ...activeConfig, maxPairs: 4, timeoutMs: 200 },
+      decisions: slowKeepDecisions,
+      agentId: "main",
+      totalBudgetMs: 25,
+    });
+    expect(midExpiry.results.map((r) => r.id)).toEqual(["1", "2", "3"]);
+    expect(slowKeepDecisions.evaluate).toHaveBeenCalledTimes(1);
+    expect(midExpiry.telemetry.failuresOrTimeouts.budget_exceeded).toBe(1);
+
+    // (b) A late approval resolving AFTER the monotonic total deadline is vetoed.
+    let nowMs = 1000;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
+    try {
+      const lateApproveDecisions = makeMockDecisions(async () => {
+        // Advance monotonic clock past totalBudgetMs before resolving with approval.
+        nowMs += 50;
+        return choiceOutcome("equivalent", 0.99);
+      });
+      const lateVeto = await deduplicateRecallResultsSemantic(pairItems, {
+        config: { ...activeConfig, timeoutMs: 200 },
+        decisions: lateApproveDecisions,
+        agentId: "main",
+        totalBudgetMs: 20,
+      });
+      expect(lateVeto.results.map((r) => r.id)).toEqual(["a", "b"]);
+      expect(lateVeto.telemetry.semanticFolded).toBe(0);
+      expect(lateVeto.telemetry.failuresOrTimeouts.budget_exceeded).toBe(1);
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("fails closed when totalBudgetMs is exhausted", async () => {
@@ -472,6 +521,113 @@ describe("shadow mode vs active mode", () => {
     expect(active.telemetry.divergenceVsBaseline).toBe(1);
     expect(active.telemetry.tokenUsage).toBeNull();
   });
+
+  it("prevents an alternate Active fold (A/C) from discarding C when B/C is P0 hard-blocked", async () => {
+    const a = "the owner brews pour-over black coffee every morning for focus";
+    const b = "the user drinks black pour-over coffee each morning";
+    const c =
+      "the user drinks black pour-over coffee each morning with oat milk";
+    // B/C is additive_info (P0 hardBlocked: true), while A/C is unverifiable_difference (hardBlocked: false).
+    const decisions = makeMockDecisions(async (batch) => {
+      const state = batch.state as { higherRank: string; lowerRank: string };
+      if (state.higherRank === a && state.lowerRank === b) {
+        return choiceOutcome("keep_both", 0.95);
+      }
+      // Even if the judge would approve A/C, C must be vetoed because B/C is P0 hard-blocked!
+      return choiceOutcome("equivalent", 1.0);
+    });
+
+    const active = await deduplicateRecallResultsSemantic(
+      [
+        { id: "A", text: a },
+        { id: "B", text: b },
+        { id: "C", text: c },
+      ],
+      {
+        config: {
+          ...DEFAULT_SEMANTIC_DEDUP_CONFIG,
+          enabled: true,
+          mode: "active",
+          maxPairs: 6,
+        },
+        decisions,
+        agentId: "main",
+      },
+    );
+
+    expect(active.results.map((r) => r.id)).toEqual(["A", "B", "C"]);
+    expect(active.telemetry.semanticFolded).toBe(0);
+    expect(active.telemetry.hardGuardBlocked).toBeGreaterThanOrEqual(1);
+    // Only A/B should have been evaluated; A/C must be vetoed before calling Decision Runtime.
+    expect(decisions.evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps Shadow and Active simulation state aligned on [A, B, C] and separates p0Protected from hardGuardBlocked", async () => {
+    const a = "the owner brews pour-over black coffee every morning";
+    const b = "the user drinks black pour-over coffee each morning";
+    const c = "the owner enjoys fresh black pour-over coffee in mornings";
+
+    const makeJudge = () =>
+      makeMockDecisions(async (batch) => {
+        const state = batch.state as { higherRank: string; lowerRank: string };
+        if (state.higherRank === a && state.lowerRank === b) {
+          return choiceOutcome("equivalent", 0.95);
+        }
+        if (state.higherRank === a && state.lowerRank === c) {
+          return choiceOutcome("keep_both", 0.95);
+        }
+        // B/C would approve — must NEVER be evaluated in either shadow or active because B folded into A!
+        return choiceOutcome("equivalent", 0.99);
+      });
+
+    const shadowDecisions = makeJudge();
+    const activeDecisions = makeJudge();
+    const items = [
+      { id: "A", text: a },
+      { id: "B", text: b },
+      { id: "C", text: c },
+    ];
+
+    const shadow = await deduplicateRecallResultsSemantic(items, {
+      config: {
+        ...DEFAULT_SEMANTIC_DEDUP_CONFIG,
+        enabled: true,
+        mode: "shadow",
+        maxPairs: 6,
+      },
+      decisions: shadowDecisions,
+      agentId: "main",
+    });
+    const active = await deduplicateRecallResultsSemantic(items, {
+      config: {
+        ...DEFAULT_SEMANTIC_DEDUP_CONFIG,
+        enabled: true,
+        mode: "active",
+        maxPairs: 6,
+      },
+      decisions: activeDecisions,
+      agentId: "main",
+    });
+
+    // Shadow keeps all 3; Active folds B -> [A, C].
+    expect(shadow.results.map((r) => r.id)).toEqual(["A", "B", "C"]);
+    expect(active.results.map((r) => r.id)).toEqual(["A", "C"]);
+
+    // Both modes evaluate the EXACT SAME 2 pairs (A/B, A/C) and never B/C!
+    expect(shadowDecisions.evaluate).toHaveBeenCalledTimes(2);
+    expect(activeDecisions.evaluate).toHaveBeenCalledTimes(2);
+    expect(shadow.telemetry.semanticEvaluated).toBe(2);
+    expect(active.telemetry.semanticEvaluated).toBe(2);
+    expect(shadow.telemetry.shadowWouldFold).toBe(
+      active.telemetry.semanticFolded,
+    );
+    expect(shadow.telemetry.shadowWouldFold).toBe(1);
+
+    // Separate generic P0 protection (unverifiable_difference) from true hard-blocks.
+    expect(shadow.telemetry.p0Protected).toBeGreaterThanOrEqual(0);
+    expect(shadow.telemetry.hardGuardBlocked).toBe(0);
+    expect(shadow.telemetry.hardGuardBlockedByReason).toEqual({});
+  });
 });
 
 describe("offline labeled positive/negative replay benchmark", () => {
@@ -587,9 +743,10 @@ describe("offline labeled positive/negative replay benchmark", () => {
           expect(active.telemetry.semanticFolded).toBe(0);
           if (testCase.expectHardBlocked) {
             expect(active.telemetry.semanticEvaluated).toBe(0);
-            expect(active.telemetry.hardGuardProtected).toBeGreaterThanOrEqual(
-              1,
-            );
+            expect(active.telemetry.hardGuardBlocked).toBeGreaterThanOrEqual(1);
+            expect(active.telemetry.p0Protected).toBeGreaterThanOrEqual(1);
+          } else {
+            expect(active.telemetry.hardGuardBlocked).toBe(0);
           }
         } else {
           expect(active.results.map((r) => r.id)).toEqual(["first"]);
