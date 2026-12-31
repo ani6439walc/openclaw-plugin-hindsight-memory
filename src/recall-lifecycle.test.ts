@@ -1957,9 +1957,9 @@ describe("automatic recall service lifecycle", () => {
     );
   });
 
-  it("runs semantic dedup in shadow mode without altering injected recall output and logs de-identified telemetry", async () => {
+  it("runs semantic dedup in shadow mode without altering injected recall output and logs de-identified telemetry at default info level", async () => {
     await service.stop();
-    const debugLogs: string[] = [];
+    const infoLogs: string[] = [];
     const evaluate = vi.fn(async () => ({
       status: "ok" as const,
       result: {
@@ -1985,7 +1985,8 @@ describe("automatic recall service lifecycle", () => {
       runtime: { decisions: { evaluate } as DecisionRuntimeV1 },
       pluginConfig: {
         ...api.pluginConfig,
-        logging: { level: "debug" },
+        logging: undefined,
+        bank: { agentMap: { main: "private-telemetry-bank-id" } },
         recall: {
           ...api.pluginConfig?.recall,
           topK: 2,
@@ -1993,7 +1994,7 @@ describe("automatic recall service lifecycle", () => {
         },
       },
       logger: {
-        info: (message: string) => debugLogs.push(message),
+        info: (message: string) => infoLogs.push(message),
         warn: () => {},
         error: () => {},
       },
@@ -2017,7 +2018,7 @@ describe("automatic recall service lifecycle", () => {
     expect(block).toContain(paraphraseB);
     expect(block).not.toContain(distinct);
     await vi.waitFor(() => {
-      const telemetryLine = debugLogs.find((line) =>
+      const telemetryLine = infoLogs.find((line) =>
         line.includes("Recall semantic dedup:"),
       );
       expect(telemetryLine).toBeDefined();
@@ -2025,7 +2026,14 @@ describe("automatic recall service lifecycle", () => {
       expect(telemetryLine).toContain('"shadowWouldFold":1');
       expect(telemetryLine).toContain('"semanticFolded":0');
       expect(telemetryLine).not.toContain("手沖黑咖啡");
+      expect(telemetryLine).not.toContain("proxmox");
+      expect(telemetryLine).not.toContain(event.currentUserMessage);
+      expect(telemetryLine).not.toContain("private-telemetry-bank-id");
     });
+    // Existing debug-only logs (e.g. P0 Recall dedup stats) stay gated at debug level.
+    expect(
+      infoLogs.some((line) => line.includes("[Hindsight] Recall dedup:")),
+    ).toBe(false);
     expect(evaluate).toHaveBeenCalledTimes(1);
   });
 
@@ -2219,6 +2227,7 @@ describe("automatic recall service lifecycle", () => {
 
   it("folds approved semantic duplicates in active mode and backfills topK while leaving needs_memory_recall unchanged", async () => {
     await service.stop();
+    const infoLogs: string[] = [];
     const evaluate = vi.fn(
       async (
         batch: Parameters<DecisionRuntimeV1["evaluate"]>[0],
@@ -2255,12 +2264,19 @@ describe("automatic recall service lifecycle", () => {
       runtime: { decisions: { evaluate } as DecisionRuntimeV1 },
       pluginConfig: {
         ...api.pluginConfig,
+        logging: { level: "info" },
+        bank: { agentMap: { main: "private-active-bank-id" } },
         recall: {
           ...api.pluginConfig?.recall,
           topK: 2,
           decision: { enabled: true, threshold: 0.5 },
           semanticDedup: { enabled: true, mode: "active", threshold: 0.85 },
         },
+      },
+      logger: {
+        info: (message: string) => infoLogs.push(message),
+        warn: () => {},
+        error: () => {},
       },
     };
     plugin.register!(api);
@@ -2281,6 +2297,19 @@ describe("automatic recall service lifecycle", () => {
     expect(block).not.toContain(paraphraseB);
     expect(block).toContain(distinct);
     expect(evaluate).toHaveBeenCalledTimes(2);
+    const telemetryLine = infoLogs.find((line) =>
+      line.includes("Recall semantic dedup:"),
+    );
+    expect(telemetryLine).toBeDefined();
+    expect(telemetryLine).toContain('"mode":"active"');
+    expect(telemetryLine).toContain('"semanticFolded":1');
+    expect(telemetryLine).not.toContain("手沖黑咖啡");
+    expect(telemetryLine).not.toContain("proxmox");
+    expect(telemetryLine).not.toContain(event.currentUserMessage);
+    expect(telemetryLine).not.toContain("private-active-bank-id");
+    expect(
+      infoLogs.some((line) => line.includes("[Hindsight] Recall dedup:")),
+    ).toBe(false);
     expect(emit.mock.calls.map(([e]) => e.data)).toContainEqual(
       expect.objectContaining({
         kind: "hindsight-memory.decision",
@@ -2289,6 +2318,69 @@ describe("automatic recall service lifecycle", () => {
         probability: 0.92,
       }),
     );
+  });
+
+  it("suppresses P2 semantic dedup info telemetry when logging.level is warning", async () => {
+    await service.stop();
+    const infoLogs: string[] = [];
+    const evaluate = vi.fn(async () => ({
+      status: "ok" as const,
+      result: {
+        model: "fixture",
+        answers: {
+          semantic_near_duplicate: {
+            type: "choice" as const,
+            choice: "equivalent",
+            probabilities: { equivalent: 0.96 },
+            confidence: 0.96,
+          },
+        },
+      },
+      provenance: {
+        providerId: "fixture",
+        rubricVersion: "1",
+        runtimeGeneration: "fixture",
+      },
+    }));
+    api = {
+      ...api,
+      runtime: { decisions: { evaluate } as DecisionRuntimeV1 },
+      pluginConfig: {
+        ...api.pluginConfig,
+        logging: { level: "warning" },
+        recall: {
+          ...api.pluginConfig?.recall,
+          topK: 2,
+          semanticDedup: { enabled: true, mode: "active", threshold: 0.85 },
+        },
+      },
+      logger: {
+        info: (message: string) => infoLogs.push(message),
+        warn: () => {},
+        error: () => {},
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        {
+          id: "m1",
+          text: "主人每天早晨都會喝手沖黑咖啡來提神醒腦",
+          type: "observation",
+        },
+        {
+          id: "m2",
+          text: "使用者每天早晨都會喝手沖黑咖啡幫助提神",
+          type: "observation",
+        },
+      ],
+    } as never);
+    await run();
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(
+      infoLogs.some((line) => line.includes("Recall semantic dedup:")),
+    ).toBe(false);
   });
 
   it("never lets active semantic dedup override a P0 hard-guard protected pair", async () => {

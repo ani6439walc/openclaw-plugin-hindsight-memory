@@ -274,7 +274,7 @@ a slow judge never deducts summary budget or triggers raw-memory fallback.
 Semantic dedup runs strictly within a single recall's authorized bank/audience
 and never mutates the input array or memory bank.
 
-**P2 telemetry (de-identified logs)**: logged at `debug` level with zero raw
+**P2 telemetry (de-identified logs)**: logged at `info` level with zero raw
 memory text, queries, or bank IDs (note: the configured local OpenClaw Decision
 Runtime/provider still receives candidate pair text to perform semantic
 judgment, including in `shadow` mode): `mode`, `candidates`, `p0Protected`
