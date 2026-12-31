@@ -605,7 +605,7 @@ export function createRecall(
         }
         assertCurrent();
         folded = semanticDedup.results;
-        debug(
+        log.info(
           `[Hindsight] Recall semantic dedup: ${JSON.stringify(semanticDedup.telemetry)}`,
         );
       }
@@ -663,7 +663,7 @@ export function createRecall(
           })
             .then((semanticDedup) => {
               if (shadowSignal.aborted) return;
-              debug(
+              log.info(
                 `[Hindsight] Recall semantic dedup: ${JSON.stringify(semanticDedup.telemetry)}`,
               );
             })
