@@ -740,6 +740,50 @@ export function canSafelyFoldNearDuplicate(a: string, b: string): boolean {
   return evaluateHardGuard(a, b).allowFold;
 }
 
+const MIN_SEMANTIC_SUBSTRING_CHARS = 8;
+
+/**
+ * Lexical candidate selector for P1a semantic near-duplicate judgment.
+ * Uses Jaccard similarity (>= 0.25 over ASCII words and CJK bigrams) or
+ * normalized substring containment ONLY to pick candidate pairs.
+ * Callers MUST still enforce `evaluateHardGuard` first (non-overridable P0).
+ */
+export function isSemanticNearDuplicateCandidate(
+  a: string,
+  b: string,
+): boolean {
+  if (
+    a.length > RECALL_DEDUP_TEXT_CHARS ||
+    b.length > RECALL_DEDUP_TEXT_CHARS
+  ) {
+    return false;
+  }
+  const left = buildFeatures(a);
+  const right = buildFeatures(b);
+  if (left.looseNorm.length === 0 || right.looseNorm.length === 0) {
+    return false;
+  }
+  if (left.looseNorm === right.looseNorm) return true;
+  const minLength = Math.min(left.looseNorm.length, right.looseNorm.length);
+  if (
+    minLength >= MIN_SEMANTIC_SUBSTRING_CHARS &&
+    (left.looseNorm.includes(right.looseNorm) ||
+      right.looseNorm.includes(left.looseNorm))
+  ) {
+    return true;
+  }
+  if (left.features.size === 0 || right.features.size === 0) return false;
+  const [small, large] =
+    left.features.size <= right.features.size
+      ? [left.features, right.features]
+      : [right.features, left.features];
+  let intersection = 0;
+  for (const feature of small) if (large.has(feature)) intersection += 1;
+  const union = left.features.size + right.features.size - intersection;
+  // inter / union >= 0.25, compared in integers.
+  return union > 0 && intersection * 4 >= union;
+}
+
 function jaccardAtLeast(left: Set<string>, right: Set<string>): boolean {
   if (left.size === 0 || right.size === 0) return false;
   const [small, large] =

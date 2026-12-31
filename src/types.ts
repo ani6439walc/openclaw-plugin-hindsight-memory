@@ -77,6 +77,17 @@ export interface DecisionConfig {
   minChars?: number;
 }
 
+export type SemanticDedupMode = "shadow" | "active";
+
+export interface SemanticDedupConfig {
+  enabled?: boolean;
+  mode?: SemanticDedupMode;
+  threshold?: number;
+  maxPairs?: number;
+  timeoutMs?: number;
+  totalBudgetMs?: number;
+}
+
 export interface PluginConfig {
   baseUrl?: string;
   apiKey?: string | ParsedSecretRef;
@@ -98,6 +109,7 @@ export interface PluginConfig {
     skipSessions?: string[];
     decision?: DecisionConfig;
     summary?: { enabled?: boolean; model?: string };
+    semanticDedup?: SemanticDedupConfig;
   };
   retain?: {
     everyNTurns?: number;

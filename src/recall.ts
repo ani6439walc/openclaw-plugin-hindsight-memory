@@ -38,6 +38,7 @@ import * as log from "./logger.js";
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { recallDates } from "./recall-dates.js";
 import { deduplicateRecallResultsWithStats } from "./recall-dedup.js";
+import { deduplicateRecallResultsSemantic } from "./recall-semantic-dedup.js";
 import {
   DECISION_CONTEXT_MAX_CHARS,
   DECISION_CONTEXT_MAX_TOTAL_CHARS,
@@ -174,6 +175,8 @@ export function createRecall(
     pluginConfig.recall.timeoutMs + RECALL_HOOK_TIMEOUT_MARGIN_MS;
   const inflightRecalls = new Map<string, Promise<RecallResponse>>();
   const recallResultByRunId = new Map<string, PreparedRecall | null>();
+  let shadowAbort = new AbortController();
+  const pendingShadowDedup = new Set<Promise<void>>();
   async function prepareHindsightTurnContext(
     event: {
       prompt: string;
@@ -570,11 +573,108 @@ export function createRecall(
 
       // Fold exact and hard-guard-verified near-duplicates before the topK cap
       // so repeated copies cannot crowd out later distinct results.
-      const { results: folded, stats: dedupStats } =
-        deduplicateRecallResultsWithStats(response.results);
+      const p0Dedup = deduplicateRecallResultsWithStats(response.results);
+      let folded = p0Dedup.results;
+      const dedupStats = p0Dedup.stats;
       if (dedupStats.folded > 0 || dedupStats.protected > 0) {
         debug(`[Hindsight] Recall dedup: ${JSON.stringify(dedupStats)}`);
       }
+      if (
+        pluginConfig.recall.semanticDedup.enabled &&
+        pluginConfig.recall.semanticDedup.mode === "active"
+      ) {
+        const semanticBudgetMs = Math.min(
+          pluginConfig.recall.semanticDedup.totalBudgetMs,
+          Math.max(0, remainingBudgetMs() - 250),
+        );
+        const semanticDedup = await deduplicateRecallResultsSemantic(
+          response.results,
+          {
+            p0Baseline: p0Dedup,
+            config: pluginConfig.recall.semanticDedup,
+            decisions: api.runtime?.decisions,
+            agentId: resolvedCtxForRecall?.agentId,
+            signal,
+            totalBudgetMs: semanticBudgetMs,
+            assertCurrent,
+          },
+        );
+        if (!isCurrentRecall()) {
+          cancelStage();
+          return null;
+        }
+        assertCurrent();
+        folded = semanticDedup.results;
+        debug(
+          `[Hindsight] Recall semantic dedup: ${JSON.stringify(semanticDedup.telemetry)}`,
+        );
+      }
+      const launchShadowSemanticDedup = () => {
+        if (
+          !pluginConfig.recall.semanticDedup.enabled ||
+          pluginConfig.recall.semanticDedup.mode !== "shadow"
+        ) {
+          return;
+        }
+        const shadowSignal = AbortSignal.any([
+          lifecycle.signal,
+          shadowAbort.signal,
+        ]);
+        if (shadowSignal.aborted) return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let settled = false;
+        let resolveTask!: () => void;
+        const shadowTask = new Promise<void>((resolve) => {
+          resolveTask = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+        });
+        const cleanup = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          shadowSignal.removeEventListener("abort", onAbort);
+          pendingShadowDedup.delete(shadowTask);
+          resolveTask();
+        };
+        const onAbort = () => {
+          cleanup();
+        };
+        shadowSignal.addEventListener("abort", onAbort, { once: true });
+        // Defer the ENTIRE shadow pass (guard/lexical scan + Decision Runtime)
+        // to a later event-loop turn so recall returns strictly before shadow starts.
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (shadowSignal.aborted) {
+            cleanup();
+            return;
+          }
+          void deduplicateRecallResultsSemantic(response.results, {
+            p0Baseline: p0Dedup,
+            config: pluginConfig.recall.semanticDedup,
+            decisions: api.runtime?.decisions,
+            agentId: resolvedCtxForRecall?.agentId,
+            signal: shadowSignal,
+            totalBudgetMs: pluginConfig.recall.semanticDedup.totalBudgetMs,
+            assertCurrent: ctx.assertMemoryAudienceCurrent,
+          })
+            .then((semanticDedup) => {
+              if (shadowSignal.aborted) return;
+              debug(
+                `[Hindsight] Recall semantic dedup: ${JSON.stringify(semanticDedup.telemetry)}`,
+              );
+            })
+            .catch(() => {
+              // Shadow mode runs off the critical path; never leak unhandled rejections.
+            })
+            .finally(cleanup);
+        }, 0);
+        timer.unref?.();
+        pendingShadowDedup.add(shadowTask);
+      };
       const results = pluginConfig.recall.topK
         ? folded.slice(0, pluginConfig.recall.topK)
         : folded;
@@ -638,6 +738,7 @@ export function createRecall(
         if (memoriesFormatted === null) {
           if (runRecallCacheKey)
             setCappedMapValue(recallResultByRunId, runRecallCacheKey, null);
+          launchShadowSemanticDedup();
           return null;
         }
       } else {
@@ -664,6 +765,7 @@ ${memoriesFormatted}
       const prepared = { contextMessage, itemsCount: results.length };
       if (runRecallCacheKey)
         setCappedMapValue(recallResultByRunId, runRecallCacheKey, prepared);
+      launchShadowSemanticDedup();
       return contribution(prepared);
     } catch (error) {
       if (!isCurrentRecall()) {
@@ -710,6 +812,9 @@ ${memoriesFormatted}
     clear() {
       inflightRecalls.clear();
       recallResultByRunId.clear();
+      shadowAbort.abort(new DOMException("Recall cleared", "AbortError"));
+      shadowAbort = new AbortController();
+      pendingShadowDedup.clear();
     },
   };
 }

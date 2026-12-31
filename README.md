@@ -179,6 +179,7 @@ Remove `recall.preferObservations`, `recall.preamble`, `recall.roles`, `retain.t
 | `recall.contextTurns`     | `1`               | Number of user turns to include when composing recall query context. `1` keeps latest-message-only behavior.                                                                                                                                                                                    |
 | `recall.minTriggerChars`  | `5`               | Minimum cleaned current query length for automatic recall, before conversation context is added. Positive integer, counted in JavaScript UTF-16 code units (most Chinese characters count as one). Set to `1` to allow single-character requests; empty and operational inputs remain excluded. |
 | `recall.decision`         | —                 | Optional [Decision gate](#gate-automatic-recall-with-a-decision-model) for automatic recall.                                                                                                                                                                                                    |
+| `recall.semanticDedup`    | —                 | Optional [bounded semantic near-duplicate judgment](#bounded-semantic-near-duplicate-judgment-p1a--p2) (default disabled, `shadow` mode) via OpenClaw Decision Runtime.                                                                                                                         |
 | `recall.maxQueryChars`    | `800`             | Maximum character length for the composed recall query before calling recall.                                                                                                                                                                                                                   |
 | `recall.turnContextMode`  | `"hook"`          | For user-position recall, `hook` uses the prompt hook, `context-engine` delegates to the v1 Context Engine, and `auto` uses the hook if the engine made no attempt or deferred for a missing audience and the hook supplies one.                                                                |
 | `baseUrl`                 | —                 | Required remote server URL; defaults to `HINDSIGHT_API_URL`                                                                                                                                                                                                                                     |
@@ -231,6 +232,68 @@ information.
 A low probability produces a Decision skip. If Decision is unavailable, times
 out, fails, or returns an invalid answer, automatic recall falls back to
 `recall.minTriggerChars` while the prompt hook and its audience are still current.
+
+### Bounded semantic near-duplicate judgment (P1a + P2)
+
+Set `recall.semanticDedup.enabled` to run bounded semantic near-duplicate
+judgment through OpenClaw's existing Decision Runtime (`api.runtime.decisions`,
+`purpose: "hindsight.recall_semantic_dedup"`, `priority: "optional"`). This
+layer is independent of `recall.decision` (`needs_memory_recall`) and never
+modifies the recall gate.
+
+**Non-overridable P0 > P1a hierarchy**: the deterministic P0 hard-guard
+(`evaluateHardGuard`) always runs first on raw memory text against **all**
+currently-kept earlier items. Any candidate that is P0 hard-blocked
+(`negation_or_auth_mismatch`, `url_or_path_mismatch`, `version_mismatch`,
+`date_or_time_mismatch`, `numeric_or_unit_mismatch`,
+`subject_or_entity_mismatch`, `additive_info`, `oversized_text`) against any
+kept earlier item is vetoed and **never** sent to or overridden by the semantic
+judge. Lexical similarity (Jaccard >= 0.25 or normalized substring containment)
+is used only to select eligible candidate pairs from non-hard-blocked P0-kept
+items.
+
+| Setting                              | Default    | Behavior                                                                                                                                                                         |
+| ------------------------------------ | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `recall.semanticDedup.enabled`       | `false`    | Enable bounded semantic near-duplicate judgment after P0 hard-guard filtering.                                                                                                   |
+| `recall.semanticDedup.mode`          | `"shadow"` | `"shadow"` runs off the output-critical path (never blocks recall/summary or alters P0 output) and logs P2 telemetry; `"active"` folds approved pairs before `recall.topK`.      |
+| `recall.semanticDedup.threshold`     | `0.85`     | Minimum Decision confidence (`[0, 1]`) required to approve folding an `equivalent` or `supersedes` pair.                                                                         |
+| `recall.semanticDedup.maxPairs`      | `4`        | Maximum candidate pairs evaluated per recall (`1` to `16`).                                                                                                                      |
+| `recall.semanticDedup.timeoutMs`     | `800`      | Per-pair Decision timeout in milliseconds (`100` to `10000`).                                                                                                                    |
+| `recall.semanticDedup.totalBudgetMs` | `1500`     | Single monotonic total time budget in milliseconds per recall (`100` to `15000`); in `"active"` mode, further capped by remaining prompt hook budget (250 ms completion margin). |
+
+**Fail-closed & off-critical-path guarantees**: a single monotonic deadline is
+captured before profiling; expired or aborted passes stop scanning immediately
+and veto any late approval. Every failure path — `timeout`, `unavailable`
+(missing runtime or agent ID), `low_confidence`, `budget_exceeded` (`maxPairs`
+or `totalBudgetMs`), `aborted`, or `error` (thrown error or malformed answer) —
+always keeps both memories and increments a low-cardinality counter. Both
+`shadow` and `active` modes share identical hypothetical fold simulation state
+so they evaluate the exact same candidate pairs; in `shadow` mode, evaluation
+runs off the output-critical path after building the P0-only output/summary so
+a slow judge never deducts summary budget or triggers raw-memory fallback.
+Semantic dedup runs strictly within a single recall's authorized bank/audience
+and never mutates the input array or memory bank.
+
+**P2 telemetry (de-identified logs)**: logged at `debug` level with zero raw
+memory text, queries, or bank IDs (note: the configured local OpenClaw Decision
+Runtime/provider still receives candidate pair text to perform semantic
+judgment, including in `shadow` mode): `mode`, `candidates`, `p0Protected`
+(total P0-protected items including `unverifiable_difference`),
+`hardGuardBlocked` (true non-overridable P0 hard-blocks only),
+`protectedByReason`, `hardGuardBlockedByReason`, `semanticEvaluated`,
+`semanticFolded`, `shadowWouldFold`, `divergenceVsBaseline`,
+`failuresOrTimeouts`, `latencyMs`, `latencyMsP50`, `latencyMsP95`,
+`tokenUsage` (`{ inputTokens, outputTokens }` when reported by Decision
+Runtime, else `null`), and `samplingDenominator` (`rawCount`, `eligiblePairs`,
+`evaluatedPairs`, `skippedByBudget`). Un-annotated runtime
+counters are never labeled as precision, recall, or false-merge rates.
+
+**Shadow graduation & immediate rollback**: start with `mode: "shadow"` and
+promote to `mode: "active"` only after confirming zero P0 hard-guard overrides,
+P95 latency within `totalBudgetMs`, low `timeout`/`error` failure rates, and a
+human-labeled shadow replay review. To roll back immediately without code
+changes, set `recall.semanticDedup.mode` to `"shadow"` or
+`recall.semanticDedup.enabled` to `false`.
 
 ### Summarize automatic recall
 
@@ -422,7 +485,7 @@ For full documentation, configuration options, troubleshooting, and development 
 
 Ubuntu CI uses Node 24.22.1 and 26.12.1. Run `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test` (serial), `pnpm build` (clean compilation), then `pnpm test:plugin-loader`. The loader check registers the compiled entry and compares its advertised tools with the manifest.
 
-The entry point wires a registration-owned client and outbox to recall, retention, and the V2 knowledge tool factory. `src/config.ts` validates the manifest, `src/bank-routing.ts` resolves host identity and validates audiences for automatic and manual access, and `src/sanitize.ts` cleans transcript and query text. `src/recall.ts`, `src/retain.ts` and `src/retain-hooks.ts` implement the automatic paths. `src/recall.ts` runs `deduplicateRecallResultsWithStats` before `recall.topK` and logs de-identified dedup counts at debug level. `src/recall-dedup.ts` exports `evaluateHardGuard`, `canSafelyFoldNearDuplicate`, `deduplicateRecallResults`, and `deduplicateRecallResultsWithStats`, enforcing fail-closed P0 hard-guards on raw memory text (negation/authorization polarity, URLs/domains/paths, versions/PRs/SHAs, dates/times/relative markers, numbers/units/signs/operators, subjects/entities, additive information, and oversized text) before allowing any fold. `src/client.ts` owns connection readiness and cancellation; `src/outbox.ts` schedules delivery from `src/retain-queue.ts`. `src/knowledge-tools.ts` owns schemas and delegates. `src/turn-context-registry.ts` retains the shared v1 Context Engine contract.
+The entry point wires a registration-owned client and outbox to recall, retention, and the V2 knowledge tool factory. `src/config.ts` validates the manifest, `src/bank-routing.ts` resolves host identity and validates audiences for automatic and manual access, and `src/sanitize.ts` cleans transcript and query text. `src/recall.ts`, `src/retain.ts` and `src/retain-hooks.ts` implement the automatic paths. `src/recall.ts` runs `deduplicateRecallResultsWithStats` before `recall.topK` and logs de-identified dedup counts at debug level, followed by optional bounded semantic near-duplicate judgment (`src/recall-semantic-dedup.ts`) when `recall.semanticDedup.enabled` is true. `src/recall-dedup.ts` exports `evaluateHardGuard`, `canSafelyFoldNearDuplicate`, `deduplicateRecallResults`, and `deduplicateRecallResultsWithStats`, enforcing fail-closed P0 hard-guards on raw memory text (negation/authorization polarity, URLs/domains/paths, versions/PRs/SHAs, dates/times/relative markers, numbers/units/signs/operators, subjects/entities, additive information, and oversized text) before allowing any fold. `src/client.ts` owns connection readiness and cancellation; `src/outbox.ts` schedules delivery from `src/retain-queue.ts`. `src/knowledge-tools.ts` owns schemas and delegates. `src/turn-context-registry.ts` retains the shared v1 Context Engine contract.
 
 ## Links
 

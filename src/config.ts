@@ -6,6 +6,7 @@ import {
   normalizeNonEmptyString,
 } from "./bank-routing.js";
 import { resolveDecisionConfig } from "./recall-decision-gate.js";
+import { resolveSemanticDedupConfig } from "./recall-semantic-dedup.js";
 const DEFAULT_RECALL_TIMEOUT_MS = 10_000;
 const configValidator = createJsonSchemaValidatorProvider({
   dialect: "draft7",
@@ -58,6 +59,7 @@ function parsePluginConfig(raw: unknown = {}) {
         enabled: recall?.summary?.enabled ?? false,
         model: normalizeNonEmptyString(recall?.summary?.model),
       },
+      semanticDedup: resolveSemanticDedupConfig(recall?.semanticDedup),
     },
     retain: {
       everyNTurns: retain?.everyNTurns ?? 1,
