@@ -57,7 +57,7 @@ function expectProtectedInBothOrders(
 }
 
 describe("evaluateHardGuard", () => {
-  it("allows exact duplicates (strict and outer whitespace/line-ending normalized only)", () => {
+  it("allows exact duplicates only on strict raw equality (a === b)", () => {
     const exact = evaluateHardGuard("same memory", "same memory");
     expect(exact).toEqual({
       allowFold: true,
@@ -66,20 +66,20 @@ describe("evaluateHardGuard", () => {
       reasons: [],
     });
 
-    const whitespace = evaluateHardGuard(
-      "  line one\r\nline two  ",
+    const crlf = evaluateHardGuard(
+      "line one\r\nline two",
       "line one\nline two",
     );
-    expect(whitespace).toEqual({
+    expect(crlf).toEqual({
       allowFold: true,
       hardBlocked: false,
-      reason: "exact_duplicate",
+      reason: "safe_near_duplicate",
       reasons: [],
     });
   });
 
   it("allows safe near-duplicates with trivial case, trailing sentence punctuation, or framing prefix differences", () => {
-    const punct = evaluateHardGuard("Hello world", "  hello world. ");
+    const punct = evaluateHardGuard("Hello world", "hello world.");
     expect(punct).toEqual({
       allowFold: true,
       hardBlocked: false,
@@ -173,6 +173,19 @@ describe("Round 1 Gate regression tests (both orders)", () => {
       '[label](https://example.test/guide "staging walkthrough with disposable fixtures only")',
       '[label](https://example.test/guide "production handbook for live customer records")',
       "url_or_path_mismatch",
+    );
+  });
+
+  it("keeps trailing NBSP (U+00A0) and trailing ASCII space on paths in both orders", () => {
+    expectProtectedInBothOrders(
+      "/data/report",
+      "/data/report\u00A0",
+      "additive_info",
+    );
+    expectProtectedInBothOrders(
+      "/data/report",
+      "/data/report ",
+      "additive_info",
     );
   });
 });
@@ -403,7 +416,7 @@ describe("deduplicateRecallResults", () => {
     const results = deduplicateRecallResults([
       { id: "first", text: "Hello world!" },
       { id: "second", text: "hello world" },
-      { id: "third", text: "  HELLO world. " },
+      { id: "third", text: "HELLO world." },
     ]);
     expect(results.map((item) => item.id)).toEqual(["first"]);
   });
@@ -609,7 +622,7 @@ describe("deduplicateRecallResults", () => {
     const missing = { id: "missing" };
     const numeric = { id: "numeric", text: 3 };
     const blank = { id: "blank", text: "" };
-    const blankAgain = { id: "blank-again", text: "   " };
+    const blankAgain = { id: "blank-again", text: "" };
     const results = deduplicateRecallResults([
       missing,
       numeric,
@@ -656,7 +669,7 @@ describe("deduplicateRecallResults", () => {
       },
       {
         id: "2",
-        text: "主人同意部署 OpenClaw 新版本到正式環境 wei-framework 節點  ",
+        text: "主人同意部署 OpenClaw 新版本到正式環境 wei-framework 節點",
       },
       {
         id: "3",

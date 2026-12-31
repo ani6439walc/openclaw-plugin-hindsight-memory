@@ -1905,7 +1905,7 @@ describe("automatic recall service lifecycle", () => {
         },
         {
           id: "experience",
-          text: `經驗紀錄${shared}  `,
+          text: `經驗紀錄${shared}`,
           type: "experience",
         },
         { id: "rule", text: distinct, type: "observation" },

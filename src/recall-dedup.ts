@@ -48,7 +48,6 @@ export interface DeduplicateRecallResult<T> {
 
 interface GuardProfile {
   raw: string;
-  outerNorm: string;
   coreNorm: string;
   looseNorm: string;
   features: Set<string>;
@@ -68,7 +67,7 @@ interface GuardProfile {
 }
 
 const FRAMING_PREFIXES =
-  /^(?:(?:觀察到|經驗紀錄|經驗記錄|補充紀錄|補充記錄|補充說明|記憶紀錄|观察到|经验记录|补充记录|补充说明|记忆记录)(?:\s*[:：]\s*|\s*)|(?:noted that|observed that|recorded that|remembered that)(?:\s*[:：]\s*|\s+))+/i;
+  /^(?:(?:觀察到|經驗紀錄|經驗記錄|補充紀錄|補充記錄|補充說明|記憶紀錄|观察到|经验记录|补充记录|补充说明|记忆记录)(?:[ \t]*[:：][ \t]*|[ \t]*)|(?:noted that|observed that|recorded that|remembered that)(?:[ \t]*[:：][ \t]*|[ \t]+))+/i;
 
 const EN_POLARITY_RE =
   /\b(?:not|no|never|none|nor|neither|nothing|nobody|nowhere|don't|doesn't|didn't|cannot|can't|won't|wouldn't|shouldn't|couldn't|mustn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|needn't|shan't|mightn't|without|revokes?|revoked|revoking|revocation|forbids?|forbade|forbidden|forbidding|den(?:y|ies|ied|ying|ial)|disables?|disabled|disabling|disallows?|disallowed|disallowing|disapproves?|disapproved|disapproval|unlike|dislikes?|disliked|rejects?|rejected|rejecting|rejection|cancels?|canceled|cancelled|canceling|cancelling|cancellation|prohibits?|prohibited|prohibiting|prohibition|bans?|banned|banning|blocks?|blocked|blocking|refuses?|refused|refusing|refusal|opposes?|opposed|opposing|withdraws?|withdrew|withdrawn|withdrawing|rescinds?|rescinded|rescinding|unauthori[sz]ed?|unapproved|suspends?|suspended|terminates?|terminated|stops?|stopped|false|off|opt-out|optout|allows?|allowed|allowing|approves?|approved|approving|approval|authori[sz]es?|authori[sz]ed|authori[sz]ing|authori[sz]ation|grants?|granted|granting|enables?|enabled|enabling|permits?|permitted|permitting|permission|likes?|liked|loves?|loved|prefers?|preferred|accepts?|accepted|agrees?|agreed|yes|true|on|always|must|required|mandatory|opt-in|optin)\b/gi;
@@ -126,11 +125,11 @@ function isCjk(code: number): boolean {
   );
 }
 
-// Only normalizes line endings (\r\n / \r -> \n) and outer leading/trailing
-// whitespace. Interior whitespace is never collapsed so paths, quotes, and
-// code spans with significant spaces remain intact.
-function normalizeOuterAndLineEndings(value: string): string {
-  return value.replace(/\r\n?/g, "\n").trim();
+// Only normalizes CRLF/CR line endings to LF. Neither outer nor interior
+// whitespace (including Unicode whitespace such as NBSP U+00A0) is trimmed or
+// collapsed, so paths, quotes, and code spans with significant spaces stay intact.
+function normalizeLineEndings(value: string): string {
+  return value.replace(/\r\n?/g, "\n");
 }
 
 function canonicalUrl(raw: string): string {
@@ -518,16 +517,15 @@ function stripSafeTrailingSentencePunctuation(value: string): string {
 }
 
 // Narrow allowlist of demonstrably lossless transformations for safe
-// near-duplicate comparison. Preserves ALL internal whitespace, internal
-// punctuation (commas, colons, semicolons, quotes, signs, slashes), and
-// Markdown link titles verbatim.
+// near-duplicate comparison. Preserves ALL leading/trailing/interior whitespace
+// (including Unicode NBSP U+00A0), internal punctuation (commas, colons,
+// semicolons, quotes, signs, slashes), and Markdown link titles verbatim.
 function normalizeCoreForSafeFold(text: string): string {
-  const outer = normalizeOuterAndLineEndings(text);
-  const withoutLinkWrappers = rewriteMarkdownLinksLosslessly(outer);
+  const normalizedLines = normalizeLineEndings(text);
+  const withoutLinkWrappers = rewriteMarkdownLinksLosslessly(normalizedLines);
   const unframed = withoutLinkWrappers
-    .replace(/^(?:[-*•]\s+|>\s+|#{1,6}\s+)/, "")
-    .replace(FRAMING_PREFIXES, "")
-    .trim();
+    .replace(/^(?:[-*•][ \t]+|>[ \t]+|#{1,6}[ \t]+)/, "")
+    .replace(FRAMING_PREFIXES, "");
   const withoutTrailingPunct = stripSafeTrailingSentencePunctuation(unframed);
   return withoutTrailingPunct.toLowerCase();
 }
@@ -571,7 +569,6 @@ function buildGuardProfile(text: string): GuardProfile {
   const { looseNorm, features } = buildFeatures(text);
   return {
     raw: text,
-    outerNorm: normalizeOuterAndLineEndings(text),
     coreNorm: normalizeCoreForSafeFold(text),
     looseNorm,
     features,
@@ -617,7 +614,7 @@ function evaluateHardGuardProfiles(
   left: GuardProfile,
   right: GuardProfile,
 ): HardGuardDecision {
-  if (left.raw === right.raw || left.outerNorm === right.outerNorm) {
+  if (left.raw === right.raw) {
     return {
       allowFold: true,
       hardBlocked: false,
@@ -727,10 +724,7 @@ export function evaluateHardGuard(a: string, b: string): HardGuardDecision {
     };
   }
 
-  if (
-    a === b ||
-    normalizeOuterAndLineEndings(a) === normalizeOuterAndLineEndings(b)
-  ) {
+  if (a === b) {
     return {
       allowFold: true,
       hardBlocked: false,
@@ -761,7 +755,7 @@ function isNearDuplicateCandidate(
   candidate: GuardProfile,
   kept: GuardProfile,
 ): boolean {
-  if (candidate.raw === kept.raw || candidate.outerNorm === kept.outerNorm) {
+  if (candidate.raw === kept.raw) {
     return true;
   }
   if (candidate.coreNorm.length > 0 && candidate.coreNorm === kept.coreNorm) {
