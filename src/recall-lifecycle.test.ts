@@ -1880,7 +1880,7 @@ describe("automatic recall service lifecycle", () => {
     expect(recall).toHaveBeenCalledTimes(3);
   });
 
-  it("folds near-duplicate memories before topK so a later distinct result is injected", async () => {
+  it("folds safe near-duplicate memories before topK so a later distinct result is injected", async () => {
     await service.stop();
     api = {
       ...api,
@@ -1900,12 +1900,12 @@ describe("automatic recall service lifecycle", () => {
         { id: "world", text: shared, type: "world" },
         {
           id: "observation",
-          text: `觀察到${shared} OBS_ONLY_MARKER`,
+          text: `觀察到${shared}`,
           type: "observation",
         },
         {
           id: "experience",
-          text: `經驗紀錄${shared} EXP_ONLY_MARKER`,
+          text: `經驗紀錄${shared}`,
           type: "experience",
         },
         { id: "rule", text: distinct, type: "observation" },
@@ -1914,8 +1914,40 @@ describe("automatic recall service lifecycle", () => {
     const block = (await run())?.prependContext ?? "";
     expect(block).toContain(shared);
     expect(block).toContain(distinct);
-    expect(block).not.toContain("OBS_ONLY_MARKER");
-    expect(block).not.toContain("EXP_ONLY_MARKER");
+    expect(block).not.toContain(`觀察到${shared}`);
+    expect(block).not.toContain(`經驗紀錄${shared}`);
+    expect(emit.mock.calls.map(([event]) => event.data)).toContainEqual(
+      expect.objectContaining({
+        kind: "hindsight-memory.recall",
+        state: "completed",
+        resultCount: 2,
+      }),
+    );
+  });
+
+  it("keeps conflicting memories protected by the P0 hard-guard during auto-recall", async () => {
+    await service.stop();
+    api = {
+      ...api,
+      pluginConfig: {
+        ...api.pluginConfig,
+        recall: { ...api.pluginConfig?.recall, topK: 3 },
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    const approve = "主人同意部署 OpenClaw 新版本到正式環境 wei-framework 節點";
+    const reject =
+      "主人不同意部署 OpenClaw 新版本到正式環境 wei-framework 節點";
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        { id: "approve", text: approve, type: "world" },
+        { id: "reject", text: reject, type: "observation" },
+      ],
+    } as never);
+    const block = (await run())?.prependContext ?? "";
+    expect(block).toContain(approve);
+    expect(block).toContain(reject);
     expect(emit.mock.calls.map(([event]) => event.data)).toContainEqual(
       expect.objectContaining({
         kind: "hindsight-memory.recall",

@@ -37,7 +37,7 @@ import { verbose as debug } from "./logger.js";
 import * as log from "./logger.js";
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { recallDates } from "./recall-dates.js";
-import { deduplicateRecallResults } from "./recall-dedup.js";
+import { deduplicateRecallResultsWithStats } from "./recall-dedup.js";
 import {
   DECISION_CONTEXT_MAX_CHARS,
   DECISION_CONTEXT_MAX_TOTAL_CHARS,
@@ -568,9 +568,13 @@ export function createRecall(
         return null;
       }
 
-      // Fold near-duplicates before the topK cap so a repeated world,
-      // observation, and experience cannot crowd out a later distinct result.
-      const folded = deduplicateRecallResults(response.results);
+      // Fold exact and hard-guard-verified near-duplicates before the topK cap
+      // so repeated copies cannot crowd out later distinct results.
+      const { results: folded, stats: dedupStats } =
+        deduplicateRecallResultsWithStats(response.results);
+      if (dedupStats.folded > 0 || dedupStats.protected > 0) {
+        debug(`[Hindsight] Recall dedup: ${JSON.stringify(dedupStats)}`);
+      }
       const results = pluginConfig.recall.topK
         ? folded.slice(0, pluginConfig.recall.topK)
         : folded;
