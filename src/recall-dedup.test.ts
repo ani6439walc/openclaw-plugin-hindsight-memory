@@ -218,6 +218,29 @@ describe("deduplicateRecallResults", () => {
     expect(adjacent.map((item) => item.id)).toEqual(["hyphen", "plain"]);
   });
 
+  it("ignores a URL inside a markdown title and still reads the next link", () => {
+    const titled = deduplicateRecallResults([
+      { id: "bare", text: `${ENGLISH} https://example.test/runbook` },
+      {
+        id: "title-url",
+        text: `${ENGLISH} [Runbook](https://example.test/runbook "See https://example.test/ops")`,
+      },
+    ]);
+    expect(titled.map((item) => item.id)).toEqual(["bare"]);
+
+    const adjacent = deduplicateRecallResults([
+      {
+        id: "hyphen",
+        text: `${ENGLISH} [a](https://example.test/a "See https://example.test/ops")/[b](https://example.test/runbook-v2)`,
+      },
+      {
+        id: "plain",
+        text: `${ENGLISH} [a](https://example.test/a "See https://example.test/ops")/[b](https://example.test/runbookv2)`,
+      },
+    ]);
+    expect(adjacent.map((item) => item.id)).toEqual(["hyphen", "plain"]);
+  });
+
   it("keeps an empty list, a single item, and items with missing or empty text", () => {
     expect(deduplicateRecallResults([])).toEqual([]);
     expect(deduplicateRecallResults(undefined)).toEqual([]);

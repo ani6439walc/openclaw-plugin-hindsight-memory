@@ -59,21 +59,66 @@ function canonicalUrl(raw: string): string {
   }
 }
 
-// A `](url)` destination ends at ASCII whitespace (so `"title"`, `'title'`,
-// and `(title)` stay out of the URL) or at the matching `)`. `](<url>)` and
-// `<url>` end at `>`. Punctuation inside that span is kept. The scan resumes
-// after each span, so `[a](url1)/[b](url2)` yields both URLs.
+function isAsciiSpace(char: string): boolean {
+  return char === " " || char === "\t" || char === "\n" || char === "\r";
+}
+
+// A quoted or parenthesized CommonMark title. Returns the index after it.
+function readLinkTitle(text: string, start: number): number {
+  const opener = text[start];
+  if (opener !== '"' && opener !== "'" && opener !== "(") return -1;
+  const closer = opener === "(" ? ")" : opener;
+  for (let index = start + 1; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "\\") {
+      index += 1;
+      continue;
+    }
+    if (char === closer) return index + 1;
+  }
+  return -1;
+}
+
+// After a destination, optional whitespace + title + `)` closes the inline
+// link. Undefined means the link does not close, so the caller must not skip
+// past a later real URL.
+function inlineLinkEnd(text: string, from: number): number | undefined {
+  let index = from;
+  while (isAsciiSpace(text[index] ?? "")) index += 1;
+  if (text[index] === ")") return index + 1;
+  const afterTitle = readLinkTitle(text, index);
+  if (afterTitle < 0) return;
+  let cursor = afterTitle;
+  while (isAsciiSpace(text[cursor] ?? "")) cursor += 1;
+  if (text[cursor] !== ")") return;
+  return cursor + 1;
+}
+
+// A `](url)` destination ends at ASCII whitespace or the matching `)`.
+// `](<url>)` and `<url>` end at `>`. Punctuation inside that span is kept.
+// A closed inline link resumes after its final `)`, so a URL inside the title
+// is skipped and `[a](url1 "title")/[b](url2)` still yields url2.
 function urlSpan(text: string, start: number): { raw: string; end: number } {
   if (text[start - 1] === "<") {
     const close = text.indexOf(">", start);
-    if (close > start) return { raw: text.slice(start, close), end: close + 1 };
+    if (close > start) {
+      const raw = text.slice(start, close);
+      const inline = text.slice(Math.max(0, start - 3), start) === "](<";
+      const end = inline
+        ? (inlineLinkEnd(text, close + 1) ?? close + 1)
+        : close + 1;
+      return { raw, end };
+    }
   }
   if (text.slice(Math.max(0, start - 2), start) === "](") {
     let balance = 1;
     for (let index = start; index < text.length; index += 1) {
       const char = text[index] ?? "";
-      if (char === " " || char === "\t" || char === "\n" || char === "\r") {
-        return { raw: text.slice(start, index), end: index };
+      if (isAsciiSpace(char)) {
+        return {
+          raw: text.slice(start, index),
+          end: inlineLinkEnd(text, index) ?? index,
+        };
       }
       if (char === "(") balance += 1;
       else if (char === ")") {
