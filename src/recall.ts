@@ -620,27 +620,59 @@ export function createRecall(
           lifecycle.signal,
           shadowAbort.signal,
         ]);
-        const shadowTask = deduplicateRecallResultsSemantic(response.results, {
-          p0Baseline: p0Dedup,
-          config: pluginConfig.recall.semanticDedup,
-          decisions: api.runtime?.decisions,
-          agentId: resolvedCtxForRecall?.agentId,
-          signal: shadowSignal,
-          totalBudgetMs: pluginConfig.recall.semanticDedup.totalBudgetMs,
-          assertCurrent: ctx.assertMemoryAudienceCurrent,
-        })
-          .then((semanticDedup) => {
-            if (shadowSignal.aborted) return;
-            debug(
-              `[Hindsight] Recall semantic dedup: ${JSON.stringify(semanticDedup.telemetry)}`,
-            );
+        if (shadowSignal.aborted) return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let settled = false;
+        let resolveTask!: () => void;
+        const shadowTask = new Promise<void>((resolve) => {
+          resolveTask = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+        });
+        const cleanup = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            timer = undefined;
+          }
+          shadowSignal.removeEventListener("abort", onAbort);
+          pendingShadowDedup.delete(shadowTask);
+          resolveTask();
+        };
+        const onAbort = () => {
+          cleanup();
+        };
+        shadowSignal.addEventListener("abort", onAbort, { once: true });
+        // Defer the ENTIRE shadow pass (guard/lexical scan + Decision Runtime)
+        // to a later event-loop turn so recall returns strictly before shadow starts.
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (shadowSignal.aborted) {
+            cleanup();
+            return;
+          }
+          void deduplicateRecallResultsSemantic(response.results, {
+            p0Baseline: p0Dedup,
+            config: pluginConfig.recall.semanticDedup,
+            decisions: api.runtime?.decisions,
+            agentId: resolvedCtxForRecall?.agentId,
+            signal: shadowSignal,
+            totalBudgetMs: pluginConfig.recall.semanticDedup.totalBudgetMs,
+            assertCurrent: ctx.assertMemoryAudienceCurrent,
           })
-          .catch(() => {
-            // Shadow mode runs off the critical path; never leak unhandled rejections.
-          })
-          .finally(() => {
-            pendingShadowDedup.delete(shadowTask);
-          });
+            .then((semanticDedup) => {
+              if (shadowSignal.aborted) return;
+              debug(
+                `[Hindsight] Recall semantic dedup: ${JSON.stringify(semanticDedup.telemetry)}`,
+              );
+            })
+            .catch(() => {
+              // Shadow mode runs off the critical path; never leak unhandled rejections.
+            })
+            .finally(cleanup);
+        }, 0);
+        timer.unref?.();
         pendingShadowDedup.add(shadowTask);
       };
       const results = pluginConfig.recall.topK

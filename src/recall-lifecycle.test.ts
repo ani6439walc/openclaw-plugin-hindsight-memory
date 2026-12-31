@@ -2111,6 +2111,112 @@ describe("automatic recall service lifecycle", () => {
     });
   });
 
+  it("defers the entire shadow pass to a later event-loop turn (recall returns before judge is called) with byte-for-byte P0 output parity", async () => {
+    const paraphraseA = "主人每天早晨都會喝手沖黑咖啡來提神醒腦";
+    const paraphraseB = "使用者每天早晨都會喝手沖黑咖啡幫助提神";
+    const recallPayload = {
+      results: [
+        { id: "m1", text: paraphraseA, type: "observation" as const },
+        { id: "m2", text: paraphraseB, type: "observation" as const },
+      ],
+    };
+
+    // Baseline P0-only output (semanticDedup disabled)
+    await service.stop();
+    api = {
+      ...api,
+      pluginConfig: {
+        ...api.pluginConfig,
+        recall: {
+          ...api.pluginConfig?.recall,
+          topK: 2,
+          semanticDedup: { enabled: false },
+        },
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(
+      recallPayload as never,
+    );
+    const baselineBlock = (await run())?.prependContext ?? "";
+
+    // Shadow mode output: record strict ordering between recall_returned and judge_called
+    await service.stop();
+    const order: string[] = [];
+    const debugLogs: string[] = [];
+    const evaluate = vi.fn(async () => {
+      order.push("judge_called");
+      return {
+        status: "ok" as const,
+        result: {
+          model: "fixture",
+          answers: {
+            semantic_near_duplicate: {
+              type: "choice" as const,
+              choice: "equivalent",
+              probabilities: { equivalent: 0.97 },
+              confidence: 0.97,
+            },
+          },
+        },
+        provenance: {
+          providerId: "fixture",
+          rubricVersion: "1",
+          runtimeGeneration: "fixture",
+        },
+      };
+    });
+    api = {
+      ...api,
+      runtime: { decisions: { evaluate } as DecisionRuntimeV1 },
+      pluginConfig: {
+        ...api.pluginConfig,
+        logging: { level: "debug" },
+        recall: {
+          ...api.pluginConfig?.recall,
+          topK: 2,
+          semanticDedup: { enabled: true, mode: "shadow" },
+        },
+      },
+      logger: {
+        info: (message: string) => debugLogs.push(message),
+        warn: () => {},
+        error: () => {},
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue(
+      recallPayload as never,
+    );
+
+    const shadowBlock = (await run())?.prependContext ?? "";
+    order.push("recall_returned");
+
+    // Strict return-before-judge ordering: judge must NOT have been called yet!
+    expect(order).toEqual(["recall_returned"]);
+    expect(evaluate).not.toHaveBeenCalled();
+
+    // Byte-for-byte parity with P0-only baseline (modulo minute timestamp if rolled over)
+    const stripTime = (s: string) =>
+      s.replace(
+        /Current time \([^)]+\): \d{4}-\d{2}-\d{2} \d{2}:\d{2}/,
+        "TIME",
+      );
+    expect(stripTime(shadowBlock)).toBe(stripTime(baselineBlock));
+
+    // After yielding to the event loop, the deferred shadow pass runs and logs telemetry.
+    await vi.waitFor(() => {
+      expect(order).toEqual(["recall_returned", "judge_called"]);
+      const telemetryLine = debugLogs.find((line) =>
+        line.includes("Recall semantic dedup:"),
+      );
+      expect(telemetryLine).toBeDefined();
+      expect(telemetryLine).toContain('"shadowWouldFold":1');
+    });
+  });
+
   it("folds approved semantic duplicates in active mode and backfills topK while leaving needs_memory_recall unchanged", async () => {
     await service.stop();
     const evaluate = vi.fn(

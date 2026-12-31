@@ -173,6 +173,8 @@ export interface SemanticDedupOptions<T> {
   assertCurrent?: () => void;
   /** Optional pre-computed P0 baseline to avoid running P0 twice. */
   p0Baseline?: DeduplicateRecallResult<T>;
+  /** Optional monotonic clock injector for deterministic testing (defaults to performance.now). */
+  now?: () => number;
 }
 
 export interface SemanticDedupResult<T> {
@@ -322,8 +324,10 @@ interface InternalPairEvalOptions {
   assertCurrent?: () => void;
   /** Optional pre-evaluated P0 guard to avoid repeating P0 profiling. */
   preEvaluatedGuard?: HardGuardDecision;
-  /** Optional monotonic total pass deadline (performance.now() ms). */
+  /** Optional monotonic total pass deadline (now() ms). */
   passDeadlineMs?: number;
+  /** Monotonic clock source (defaults to performance.now). */
+  now?: () => number;
 }
 
 async function evaluateSemanticPairInternal(
@@ -378,10 +382,11 @@ async function evaluateSemanticPairInternal(
     };
   }
 
+  const now = options.now ?? (() => performance.now());
+
   if (
     options.timeoutMs <= 0 ||
-    (options.passDeadlineMs !== undefined &&
-      performance.now() >= options.passDeadlineMs)
+    (options.passDeadlineMs !== undefined && now() >= options.passDeadlineMs)
   ) {
     return {
       status: "fail_closed",
@@ -404,9 +409,8 @@ async function evaluateSemanticPairInternal(
     };
   }
 
-  const startedAt = performance.now();
-  const elapsedMs = () =>
-    Math.max(0, Math.round(performance.now() - startedAt));
+  const startedAt = now();
+  const elapsedMs = () => Math.max(0, Math.round(now() - startedAt));
   const deadline = new AbortController();
   const authority = new AbortController();
   const timer = setTimeout(
@@ -526,10 +530,7 @@ async function evaluateSemanticPairInternal(
     };
   }
 
-  if (
-    options.passDeadlineMs !== undefined &&
-    performance.now() >= options.passDeadlineMs
-  ) {
+  if (options.passDeadlineMs !== undefined && now() >= options.passDeadlineMs) {
     return {
       status: "fail_closed",
       allowFold: false,
@@ -675,13 +676,14 @@ export async function deduplicateRecallResultsSemantic<T>(
   results: readonly T[] | null | undefined,
   options: SemanticDedupOptions<T>,
 ): Promise<SemanticDedupResult<T>> {
-  const startedAt = performance.now();
+  const now = options.now ?? (() => performance.now());
+  const startedAt = now();
   const effectiveTotalBudgetMs = Math.min(
     options.config.totalBudgetMs,
     options.totalBudgetMs ?? options.config.totalBudgetMs,
   );
   const deadlineMs = startedAt + effectiveTotalBudgetMs;
-  const isExpired = () => performance.now() >= deadlineMs;
+  const isExpired = () => now() >= deadlineMs;
 
   const p0 = options.p0Baseline ?? deduplicateRecallResultsWithStats(results);
   const mode = options.config.mode;
@@ -689,11 +691,11 @@ export async function deduplicateRecallResultsSemantic<T>(
   const protectedByReason: Partial<Record<HardGuardBlockReason, number>> = {
     ...p0.stats.protectedByReason,
   };
-  const {
-    hardGuardBlocked: initialHardGuardBlocked,
-    hardGuardBlockedByReason,
-  } = extractHardBlockBreakdown(protectedByReason);
-  let hardGuardBlocked = initialHardGuardBlocked;
+  const { hardGuardBlockedByReason: p0HardGuardBlockedByReason } =
+    extractHardBlockBreakdown(protectedByReason);
+  const sweepHardGuardBlockedByReason: Partial<
+    Record<TrueHardGuardBlockReason, number>
+  > = {};
 
   const p0Items = p0.results;
   const scanLimit = Math.min(p0Items.length, RECALL_DEDUP_SCAN_LIMIT);
@@ -789,8 +791,15 @@ export async function deduplicateRecallResultsSemantic<T>(
       }
 
       const keptText = readText(p0Items[keptIdx]);
-      if (keptText === undefined || keptText.length > RECALL_DEDUP_TEXT_CHARS) {
+      if (keptText === undefined) {
         continue;
+      }
+      // Constant-time oversized check: an oversized earlier retained item is
+      // P0 hard-blocked with any candidate (`oversized_text`) and must veto
+      // folding `C` rather than being skipped.
+      if (keptText.length > RECALL_DEDUP_TEXT_CHARS) {
+        vetoedByHardGuardReason = "oversized_text";
+        break;
       }
 
       const guard = evaluateHardGuard(keptText, candidateText);
@@ -811,16 +820,10 @@ export async function deduplicateRecallResultsSemantic<T>(
     }
 
     if (vetoedByHardGuardReason !== undefined) {
-      // Ensure cross-item P0 hard-block vetoes are visible in true hard-block telemetry
-      // when P0 had not already counted this candidate as hard-blocked.
-      if (
-        p0.stats.protected === 0 ||
-        hardGuardBlockedByReason[vetoedByHardGuardReason] === undefined
-      ) {
-        hardGuardBlocked += 1;
-        hardGuardBlockedByReason[vetoedByHardGuardReason] =
-          (hardGuardBlockedByReason[vetoedByHardGuardReason] ?? 0) + 1;
-      }
+      // Count each vetoed candidate accurately per reason (merged with P0 counts
+      // via per-reason max below so repeated reasons are counted without double-counting P0).
+      sweepHardGuardBlockedByReason[vetoedByHardGuardReason] =
+        (sweepHardGuardBlockedByReason[vetoedByHardGuardReason] ?? 0) + 1;
       continue;
     }
 
@@ -854,7 +857,7 @@ export async function deduplicateRecallResultsSemantic<T>(
         break outer;
       }
 
-      const remainingTotalMs = Math.floor(deadlineMs - performance.now());
+      const remainingTotalMs = Math.floor(deadlineMs - now());
       if (remainingTotalMs <= 0) {
         failuresOrTimeouts.budget_exceeded += 1;
         skippedByBudget += 1;
@@ -862,6 +865,7 @@ export async function deduplicateRecallResultsSemantic<T>(
         break outer;
       }
 
+      const limitedByTotalBudget = remainingTotalMs <= options.config.timeoutMs;
       const pairTimeoutMs = Math.min(
         options.config.timeoutMs,
         remainingTotalMs,
@@ -878,6 +882,7 @@ export async function deduplicateRecallResultsSemantic<T>(
           assertCurrent: options.assertCurrent,
           preEvaluatedGuard: pair.guard,
           passDeadlineMs: deadlineMs,
+          now,
         },
       );
 
@@ -919,6 +924,16 @@ export async function deduplicateRecallResultsSemantic<T>(
       }
 
       if (outcome.status === "fail_closed") {
+        // When a pair timer was limited by remaining total budget (or the
+        // monotonic deadline has now elapsed), timeout is TERMINAL for the pass.
+        if (
+          outcome.failureReason === "timeout" &&
+          (limitedByTotalBudget || isExpired())
+        ) {
+          failuresOrTimeouts.budget_exceeded += 1;
+          stopped = true;
+          break outer;
+        }
         failuresOrTimeouts[outcome.failureReason] += 1;
         if (
           outcome.failureReason === "aborted" ||
@@ -936,7 +951,24 @@ export async function deduplicateRecallResultsSemantic<T>(
       ? p0Items.filter((_, index) => !foldedIndices.has(index))
       : [...p0Items];
 
-  const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
+  const hardGuardBlockedByReason: Partial<
+    Record<TrueHardGuardBlockReason, number>
+  > = { ...p0HardGuardBlockedByReason };
+  for (const [key, count] of Object.entries(sweepHardGuardBlockedByReason)) {
+    const reason = key as TrueHardGuardBlockReason;
+    if (typeof count === "number" && count > 0) {
+      hardGuardBlockedByReason[reason] = Math.max(
+        hardGuardBlockedByReason[reason] ?? 0,
+        count,
+      );
+    }
+  }
+  const hardGuardBlocked = Object.values(hardGuardBlockedByReason).reduce(
+    (sum, count) => sum + (count ?? 0),
+    0,
+  );
+
+  const latencyMs = Math.max(0, Math.round(now() - startedAt));
   const divergenceVsBaseline =
     mode === "shadow" ? shadowWouldFold : semanticFolded;
 

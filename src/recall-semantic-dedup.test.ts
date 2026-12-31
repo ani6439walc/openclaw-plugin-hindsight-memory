@@ -304,7 +304,7 @@ describe("fail-closed paths", () => {
     expect(decisions.evaluate).toHaveBeenCalledTimes(1);
   });
 
-  it("stops scanning immediately when totalBudgetMs expires mid-pass and vetoes late approvals", async () => {
+  it("stops scanning immediately when totalBudgetMs expires mid-pass, treats total-budget-limited pair timeout as terminal, and vetoes late approvals", async () => {
     const items = [
       {
         id: "1",
@@ -320,42 +320,62 @@ describe("fail-closed paths", () => {
       },
     ];
 
-    // (a) First pair consumes the entire totalBudgetMs -> second pair is never scanned/evaluated.
-    const slowKeepDecisions = makeMockDecisions(async () => {
-      await new Promise((r) => setTimeout(r, 35));
+    // (a) Deterministic mid-pass budget expiry via controlled monotonic clock:
+    // pair 1 advances clock past totalBudgetMs -> pair 2 is never scanned/evaluated.
+    let clockA = 1000;
+    const midExpiryDecisions = makeMockDecisions(async () => {
+      clockA += 30;
       return choiceOutcome("keep_both", 0.95);
     });
     const midExpiry = await deduplicateRecallResultsSemantic(items, {
       config: { ...activeConfig, maxPairs: 4, timeoutMs: 200 },
-      decisions: slowKeepDecisions,
+      decisions: midExpiryDecisions,
       agentId: "main",
       totalBudgetMs: 25,
+      now: () => clockA,
     });
     expect(midExpiry.results.map((r) => r.id)).toEqual(["1", "2", "3"]);
-    expect(slowKeepDecisions.evaluate).toHaveBeenCalledTimes(1);
+    expect(midExpiryDecisions.evaluate).toHaveBeenCalledTimes(1);
     expect(midExpiry.telemetry.failuresOrTimeouts.budget_exceeded).toBe(1);
 
-    // (b) A late approval resolving AFTER the monotonic total deadline is vetoed.
-    let nowMs = 1000;
-    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => nowMs);
-    try {
-      const lateApproveDecisions = makeMockDecisions(async () => {
-        // Advance monotonic clock past totalBudgetMs before resolving with approval.
-        nowMs += 50;
-        return choiceOutcome("equivalent", 0.99);
-      });
-      const lateVeto = await deduplicateRecallResultsSemantic(pairItems, {
-        config: { ...activeConfig, timeoutMs: 200 },
-        decisions: lateApproveDecisions,
-        agentId: "main",
-        totalBudgetMs: 20,
-      });
-      expect(lateVeto.results.map((r) => r.id)).toEqual(["a", "b"]);
-      expect(lateVeto.telemetry.semanticFolded).toBe(0);
-      expect(lateVeto.telemetry.failuresOrTimeouts.budget_exceeded).toBe(1);
-    } finally {
-      nowSpy.mockRestore();
-    }
+    // (b) Total-budget-limited pair timer firing 1ms before monotonic deadline
+    // MUST be terminal (no second judge call).
+    let clockB = 2000;
+    const earlyTimerDecisions = makeMockDecisions(async () => {
+      // Simulate timer firing 1ms before deadlineMs while limitedByTotalBudget === true.
+      clockB += 24;
+      return { status: "unavailable", reason: "deadline" } as DecisionOutcome;
+    });
+    const terminalTimeout = await deduplicateRecallResultsSemantic(items, {
+      config: { ...activeConfig, maxPairs: 4, timeoutMs: 200 },
+      decisions: earlyTimerDecisions,
+      agentId: "main",
+      totalBudgetMs: 25,
+      now: () => clockB,
+    });
+    expect(terminalTimeout.results.map((r) => r.id)).toEqual(["1", "2", "3"]);
+    expect(earlyTimerDecisions.evaluate).toHaveBeenCalledTimes(1);
+    expect(terminalTimeout.telemetry.failuresOrTimeouts.budget_exceeded).toBe(
+      1,
+    );
+    expect(terminalTimeout.telemetry.failuresOrTimeouts.timeout).toBe(0);
+
+    // (c) A late approval resolving AFTER the monotonic total deadline is vetoed.
+    let clockC = 3000;
+    const lateApproveDecisions = makeMockDecisions(async () => {
+      clockC += 50;
+      return choiceOutcome("equivalent", 0.99);
+    });
+    const lateVeto = await deduplicateRecallResultsSemantic(pairItems, {
+      config: { ...activeConfig, timeoutMs: 200 },
+      decisions: lateApproveDecisions,
+      agentId: "main",
+      totalBudgetMs: 20,
+      now: () => clockC,
+    });
+    expect(lateVeto.results.map((r) => r.id)).toEqual(["a", "b"]);
+    expect(lateVeto.telemetry.semanticFolded).toBe(0);
+    expect(lateVeto.telemetry.failuresOrTimeouts.budget_exceeded).toBe(1);
   });
 
   it("fails closed when totalBudgetMs is exhausted", async () => {
@@ -560,6 +580,44 @@ describe("shadow mode vs active mode", () => {
     expect(active.telemetry.hardGuardBlocked).toBeGreaterThanOrEqual(1);
     // Only A/B should have been evaluated; A/C must be vetoed before calling Decision Runtime.
     expect(decisions.evaluate).toHaveBeenCalledTimes(1);
+  });
+
+  it("prevents an alternate Active fold (A/C) when an earlier retained B is oversized and counts repeated veto reasons per candidate", async () => {
+    const a = "the owner brews pour-over black coffee every morning for focus";
+    const oversizedB = "x".repeat(RECALL_DEDUP_TEXT_CHARS + 1);
+    const c1 = "the user drinks black pour-over coffee each morning for focus";
+    const c2 = "the owner enjoys fresh black pour-over coffee every morning";
+
+    const decisions = makeMockDecisions(async () =>
+      choiceOutcome("equivalent", 1.0),
+    );
+
+    const active = await deduplicateRecallResultsSemantic(
+      [
+        { id: "A", text: a },
+        { id: "B", text: oversizedB },
+        { id: "C1", text: c1 },
+        { id: "C2", text: c2 },
+      ],
+      {
+        config: {
+          ...DEFAULT_SEMANTIC_DEDUP_CONFIG,
+          enabled: true,
+          mode: "active",
+          maxPairs: 6,
+        },
+        decisions,
+        agentId: "main",
+      },
+    );
+
+    // Neither C1 nor C2 may be folded because earlier retained B is oversized_text.
+    expect(active.results.map((r) => r.id)).toEqual(["A", "B", "C1", "C2"]);
+    expect(active.telemetry.semanticFolded).toBe(0);
+    expect(decisions.evaluate).not.toHaveBeenCalled();
+    // Both distinct candidates C1 and C2 must be counted under oversized_text.
+    expect(active.telemetry.hardGuardBlockedByReason.oversized_text).toBe(2);
+    expect(active.telemetry.hardGuardBlocked).toBe(2);
   });
 
   it("keeps Shadow and Active simulation state aligned on [A, B, C] and separates p0Protected from hardGuardBlocked", async () => {
