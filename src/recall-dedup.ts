@@ -46,16 +46,29 @@ export interface DeduplicateRecallResult<T> {
   stats: RecallDedupStats;
 }
 
-interface TextProfile {
+interface GuardProfile {
   raw: string;
-  exactNorm: string;
+  outerNorm: string;
   coreNorm: string;
   looseNorm: string;
   features: Set<string>;
+  polarity: string[];
+  urls: Set<string>;
+  linkTitles: string[];
+  domains: Set<string>;
+  paths: Set<string>;
+  versions: string[];
+  dateTimes: string[];
+  numerics: string[];
+  mentions: Set<string>;
+  backticks: Set<string>;
+  allWords: Set<string>;
+  techIdents: Set<string>;
+  capWords: Set<string>;
 }
 
 const FRAMING_PREFIXES =
-  /^(?:(?:觀察到|經驗紀錄|經驗記錄|補充紀錄|補充記錄|補充說明|記憶紀錄|观察到|经验记录|补充记录|补充说明|记忆记录|noted that|observed that|recorded that|remembered that)\s*[:：,-]?\s*)+/i;
+  /^(?:(?:觀察到|經驗紀錄|經驗記錄|補充紀錄|補充記錄|補充說明|記憶紀錄|观察到|经验记录|补充记录|补充说明|记忆记录)(?:\s*[:：]\s*|\s*)|(?:noted that|observed that|recorded that|remembered that)(?:\s*[:：]\s*|\s+))+/i;
 
 const EN_POLARITY_RE =
   /\b(?:not|no|never|none|nor|neither|nothing|nobody|nowhere|don't|doesn't|didn't|cannot|can't|won't|wouldn't|shouldn't|couldn't|mustn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|needn't|shan't|mightn't|without|revokes?|revoked|revoking|revocation|forbids?|forbade|forbidden|forbidding|den(?:y|ies|ied|ying|ial)|disables?|disabled|disabling|disallows?|disallowed|disallowing|disapproves?|disapproved|disapproval|unlike|dislikes?|disliked|rejects?|rejected|rejecting|rejection|cancels?|canceled|cancelled|canceling|cancelling|cancellation|prohibits?|prohibited|prohibiting|prohibition|bans?|banned|banning|blocks?|blocked|blocking|refuses?|refused|refusing|refusal|opposes?|opposed|opposing|withdraws?|withdrew|withdrawn|withdrawing|rescinds?|rescinded|rescinding|unauthori[sz]ed?|unapproved|suspends?|suspended|terminates?|terminated|stops?|stopped|false|off|opt-out|optout|allows?|allowed|allowing|approves?|approved|approving|approval|authori[sz]es?|authori[sz]ed|authori[sz]ing|authori[sz]ation|grants?|granted|granting|enables?|enabled|enabling|permits?|permitted|permitting|permission|likes?|liked|loves?|loved|prefers?|preferred|accepts?|accepted|agrees?|agreed|yes|true|on|always|must|required|mandatory|opt-in|optin)\b/gi;
@@ -88,8 +101,9 @@ const RELATIVE_TIME_RE =
 
 const COMPARISON_OP_RE =
   />=|<=|!==|!=|===|==|>|<|≥|≤|≠|超過|超过|低於|低于|大於|大于|小於|小于|至少|最多|以上|以下|不超過|不超过|不少於|不少于|\b(?:at\s+least|at\s+most|more\s+than|less\s+than|greater\s+than|fewer\s+than|over|under|above|below)\b/gi;
+// Includes ASCII and Unicode sign/minus variants: + - ± −(U+2212) –(U+2013) —(U+2014) ﹣(U+FE63) －(U+FF0D) ＋(U+FF0B)
 const NUMBER_UNIT_RE =
-  /(?:(?:NT|US)\$|\$|€|£|¥|\b(?:USD|TWD|EUR|GBP|JPY)\s*)?[+-±]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:%|％|KiB|MiB|GiB|TiB|KB|MB|GB|TB|B|ms|s|m|h|d|px|em|rem|kg|g|km|cm|mm|°[CF]|元|塊|块|倍|次|個|个|人|台|筆|笔))?/gi;
+  /(?:(?:NT|US)\$|\$|€|£|¥|\b(?:USD|TWD|EUR|GBP|JPY)\s*)?[+\-±\u2212\u2013\u2014\ufe63\uff0d\uff0b]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:%|％|KiB|MiB|GiB|TiB|KB|MB|GB|TB|B|ms|s|m|h|d|px|em|rem|kg|g|km|cm|mm|°[CF]|元|塊|块|倍|次|個|个|人|台|筆|笔))?/gi;
 const CJK_NUMBER_RE =
   /百分之[零一二三四五六七八九十百千點点]+|[正負负]?[零一二三四五六七八九十百千萬億兩两]+(?:[點点][零一二三四五六七八九]+)?(?:%|％|元|塊|块|倍|次|個|个|人|台|筆|笔)?/g;
 
@@ -112,29 +126,11 @@ function isCjk(code: number): boolean {
   );
 }
 
-function normalizeExactWhitespace(value: string): string {
-  return value.replace(/\r\n?/g, "\n").trim().replace(/\s+/g, " ");
-}
-
-function trimUrlCandidate(raw: string): string {
-  let end = raw.length;
-  while (end > 0) {
-    const last = raw[end - 1] ?? "";
-    if (/[.,;:!?'"\]}>]/.test(last)) {
-      end -= 1;
-      continue;
-    }
-    if (last !== ")") break;
-    let balance = 0;
-    for (let index = 0; index < end; index += 1) {
-      const char = raw[index];
-      if (char === "(") balance += 1;
-      else if (char === ")") balance -= 1;
-    }
-    if (balance >= 0) break;
-    end -= 1;
-  }
-  return raw.slice(0, end);
+// Only normalizes line endings (\r\n / \r -> \n) and outer leading/trailing
+// whitespace. Interior whitespace is never collapsed so paths, quotes, and
+// code spans with significant spaces remain intact.
+function normalizeOuterAndLineEndings(value: string): string {
+  return value.replace(/\r\n?/g, "\n").trim();
 }
 
 function canonicalUrl(raw: string): string {
@@ -142,7 +138,7 @@ function canonicalUrl(raw: string): string {
     const url = new URL(raw);
     let canonical = `${url.protocol}//${url.host.toLowerCase()}${url.pathname}${url.search}${url.hash}`;
     // WHATWG serialization drops a trailing empty "?". Keep it when the
-    // caller already decided it belongs to the URL, as in a Markdown destination.
+    // caller already decided it belongs to the URL.
     if (raw.endsWith("?") && !canonical.endsWith("?")) canonical += "?";
     return canonical;
   } catch {
@@ -154,10 +150,14 @@ function isAsciiSpace(char: string): boolean {
   return char === " " || char === "\t" || char === "\n" || char === "\r";
 }
 
-// A quoted or parenthesized CommonMark title. Returns the index after it.
-function readLinkTitle(text: string, start: number): number {
+// A quoted or parenthesized CommonMark title. Returns the index after it and
+// the raw title text.
+function readLinkTitle(
+  text: string,
+  start: number,
+): { end: number; title: string } | undefined {
   const opener = text[start];
-  if (opener !== '"' && opener !== "'" && opener !== "(") return -1;
+  if (opener !== '"' && opener !== "'" && opener !== "(") return;
   const closer = opener === "(" ? ")" : opener;
   for (let index = start + 1; index < text.length; index += 1) {
     const char = text[index];
@@ -165,40 +165,51 @@ function readLinkTitle(text: string, start: number): number {
       index += 1;
       continue;
     }
-    if (char === closer) return index + 1;
+    if (char === closer) {
+      return { end: index + 1, title: text.slice(start + 1, index) };
+    }
   }
-  return -1;
+  return;
 }
 
 // After a destination, optional whitespace + title + `)` closes the inline
 // link. Undefined means the link does not close, so the caller must not skip
 // past a later real URL.
-function inlineLinkEnd(text: string, from: number): number | undefined {
+function inlineLinkEnd(
+  text: string,
+  from: number,
+): { end: number; title?: string } | undefined {
   let index = from;
   while (isAsciiSpace(text[index] ?? "")) index += 1;
-  if (text[index] === ")") return index + 1;
-  const afterTitle = readLinkTitle(text, index);
-  if (afterTitle < 0) return;
-  let cursor = afterTitle;
+  if (text[index] === ")") return { end: index + 1 };
+  const parsedTitle = readLinkTitle(text, index);
+  if (!parsedTitle) return;
+  let cursor = parsedTitle.end;
   while (isAsciiSpace(text[cursor] ?? "")) cursor += 1;
   if (text[cursor] !== ")") return;
-  return cursor + 1;
+  return { end: cursor + 1, title: parsedTitle.title };
 }
 
 // A `](url)` destination ends at ASCII whitespace or the matching `)`.
 // `](<url>)` and `<url>` end at `>`. Punctuation inside that span is kept.
-// A closed inline link resumes after its final `)`, so a URL inside the title
-// is skipped and `[a](url1 "title")/[b](url2)` still yields url2.
-function urlSpan(text: string, start: number): { raw: string; end: number } {
+// Bare prose URLs also preserve trailing punctuation (such as `.` or `?`) so
+// ambiguous destination boundaries (e.g. `/snapshot` vs `/snapshot.`) are
+// never silently folded.
+function urlSpan(
+  text: string,
+  start: number,
+): { raw: string; end: number; title?: string } {
   if (text[start - 1] === "<") {
     const close = text.indexOf(">", start);
     if (close > start) {
       const raw = text.slice(start, close);
       const inline = text.slice(Math.max(0, start - 3), start) === "](<";
-      const end = inline
-        ? (inlineLinkEnd(text, close + 1) ?? close + 1)
-        : close + 1;
-      return { raw, end };
+      const closed = inline ? inlineLinkEnd(text, close + 1) : undefined;
+      return {
+        raw,
+        end: closed ? closed.end : close + 1,
+        title: closed?.title,
+      };
     }
   }
   if (text.slice(Math.max(0, start - 2), start) === "](") {
@@ -206,9 +217,11 @@ function urlSpan(text: string, start: number): { raw: string; end: number } {
     for (let index = start; index < text.length; index += 1) {
       const char = text[index] ?? "";
       if (isAsciiSpace(char)) {
+        const closed = inlineLinkEnd(text, index);
         return {
           raw: text.slice(start, index),
-          end: inlineLinkEnd(text, index) ?? index,
+          end: closed ? closed.end : index,
+          title: closed?.title,
         };
       }
       if (char === "(") balance += 1;
@@ -222,14 +235,16 @@ function urlSpan(text: string, start: number): { raw: string; end: number } {
     return { raw: text.slice(start), end: text.length };
   }
   const token = /^[^\s<>"'`]*/.exec(text.slice(start))?.[0] ?? "";
-  return { raw: trimUrlCandidate(token), end: start + token.length };
+  return { raw: token, end: start + token.length };
 }
 
 function extractUrlSpans(text: string): {
   urls: Set<string>;
+  linkTitles: string[];
   withoutUrls: string;
 } {
   const urls = new Set<string>();
+  const linkTitles: string[] = [];
   const parts: string[] = [];
   let cursor = 0;
   while (cursor < text.length) {
@@ -245,9 +260,10 @@ function extractUrlSpans(text: string): {
     parts.push(text.slice(cursor, hasAngleOpener ? start - 1 : start));
     parts.push(" ");
     if (span.raw) urls.add(canonicalUrl(span.raw));
+    if (span.title !== undefined) linkTitles.push(span.title);
     cursor = span.end > start ? span.end : start + 1;
   }
-  return { urls, withoutUrls: parts.join("") };
+  return { urls, linkTitles, withoutUrls: parts.join("") };
 }
 
 function matchAllNormalized(
@@ -318,11 +334,12 @@ function extractPolarityTokens(text: string): string[] {
 
 function extractUrlAndPathSignature(text: string): {
   urls: Set<string>;
+  linkTitles: string[];
   domains: Set<string>;
   paths: Set<string>;
   withoutUrls: string;
 } {
-  const { urls, withoutUrls } = extractUrlSpans(text);
+  const { urls, linkTitles, withoutUrls } = extractUrlSpans(text);
   const domains = new Set(matchAllNormalized(withoutUrls, BARE_DOMAIN_RE));
   const unixPaths = matchAllNormalized(withoutUrls, UNIX_PATH_RE, (m) =>
     (m[1] ?? "").replace(/[.,;:!?'"\]}>)]+$/, ""),
@@ -339,6 +356,7 @@ function extractUrlAndPathSignature(text: string): {
   );
   return {
     urls,
+    linkTitles,
     domains,
     paths: new Set([...unixPaths, ...relativePaths, ...winPaths]),
     withoutUrls,
@@ -375,11 +393,15 @@ function extractNumericTokens(textWithoutUrls: string): string[] {
     COMPARISON_OP_RE,
     (m) => `op:${m[0].toLowerCase().replace(/\s+/g, " ")}`,
   );
-  const nums = matchAllNormalized(
-    textWithoutUrls,
-    NUMBER_UNIT_RE,
-    (m) => `num:${m[0].replace(/,/g, "").replace(/\s+/g, "").toLowerCase()}`,
-  );
+  const nums = matchAllNormalized(textWithoutUrls, NUMBER_UNIT_RE, (m) => {
+    const normalized = m[0]
+      .replace(/,/g, "")
+      .replace(/\s+/g, "")
+      .replace(/[\u2212\u2013\u2014\ufe63\uff0d]/g, "-")
+      .replace(/\uff0b/g, "+")
+      .toLowerCase();
+    return `num:${normalized}`;
+  });
   const cjkNums = matchAllNormalized(
     textWithoutUrls,
     CJK_NUMBER_RE,
@@ -389,57 +411,30 @@ function extractNumericTokens(textWithoutUrls: string): string[] {
 }
 
 function hasSubjectOrEntityMismatch(
-  leftRaw: string,
-  rightRaw: string,
-  leftWithoutUrls: string,
-  rightWithoutUrls: string,
+  left: GuardProfile,
+  right: GuardProfile,
 ): boolean {
-  const leftMentions = new Set(
-    matchAllNormalized(leftWithoutUrls, MENTION_RE, (m) =>
-      (m[1] ?? "").toLowerCase(),
-    ),
-  );
-  const rightMentions = new Set(
-    matchAllNormalized(rightWithoutUrls, MENTION_RE, (m) =>
-      (m[1] ?? "").toLowerCase(),
-    ),
-  );
-  if (!setEquals(leftMentions, rightMentions)) return true;
-
-  const leftBackticks = new Set(
-    matchAllNormalized(leftWithoutUrls, BACKTICK_RE, (m) =>
-      (m[1] ?? "").trim(),
-    ),
-  );
-  const rightBackticks = new Set(
-    matchAllNormalized(rightWithoutUrls, BACKTICK_RE, (m) =>
-      (m[1] ?? "").trim(),
-    ),
-  );
-  if (!setEquals(leftBackticks, rightBackticks)) return true;
-
-  const leftWords = new Set(matchAllNormalized(leftRaw, ASCII_WORD_RE));
-  const rightWords = new Set(matchAllNormalized(rightRaw, ASCII_WORD_RE));
-
-  const leftTech = new Set(matchAllNormalized(leftWithoutUrls, TECH_IDENT_RE));
-  const rightTech = new Set(
-    matchAllNormalized(rightWithoutUrls, TECH_IDENT_RE),
-  );
-  for (const token of leftTech) if (!rightWords.has(token)) return true;
-  for (const token of rightTech) if (!leftWords.has(token)) return true;
-
-  const leftCaps = new Set(
-    matchAllNormalized(leftWithoutUrls, CAPITALIZED_WORD_RE),
-  );
-  const rightCaps = new Set(
-    matchAllNormalized(rightWithoutUrls, CAPITALIZED_WORD_RE),
-  );
-  for (const token of leftCaps) if (!rightWords.has(token)) return true;
-  for (const token of rightCaps) if (!leftWords.has(token)) return true;
-
+  if (!setEquals(left.mentions, right.mentions)) return true;
+  if (!setEquals(left.backticks, right.backticks)) return true;
+  for (const token of left.techIdents) {
+    if (!right.allWords.has(token)) return true;
+  }
+  for (const token of right.techIdents) {
+    if (!left.allWords.has(token)) return true;
+  }
+  for (const token of left.capWords) {
+    if (!right.allWords.has(token)) return true;
+  }
+  for (const token of right.capWords) {
+    if (!left.allWords.has(token)) return true;
+  }
   return false;
 }
 
+// Rewrites only lossless Markdown link wrappers (`<url>` or `[label](url)`
+// without a title when the label is empty or already contained in the URL).
+// Any link with a title preserves its title verbatim so differing titles never
+// fold together.
 function rewriteMarkdownLinksLosslessly(text: string): string {
   const out: string[] = [];
   let cursor = 0;
@@ -465,8 +460,13 @@ function rewriteMarkdownLinksLosslessly(text: string): string {
         const label = text.slice(openBracket + 1, closeBracket);
         const cleanLabel = label.trim().toLowerCase();
         out.push(text.slice(cursor, openBracket));
-        if (!cleanLabel || canonical.toLowerCase().includes(cleanLabel)) {
+        if (
+          span.title === undefined &&
+          (!cleanLabel || canonical.toLowerCase().includes(cleanLabel))
+        ) {
           out.push(canonical);
+        } else if (span.title !== undefined) {
+          out.push(`${label} ${canonical} "${span.title}"`);
         } else {
           out.push(`${label} ${canonical}`);
         }
@@ -489,36 +489,54 @@ function rewriteMarkdownLinksLosslessly(text: string): string {
   return out.join("");
 }
 
-// Normalize trivial formatting/punctuation/whitespace and a closed allowlist of
-// non-substantive recall framing prefixes. Preserves all factual content.
-function normalizeCoreForSafeFold(text: string): string {
-  const withoutLinkWrappers = rewriteMarkdownLinksLosslessly(text);
+// Strip a single trailing sentence-ending punctuation mark ONLY when it is
+// demonstrably sentence prose punctuation and NOT adjacent to a URL, file path,
+// number, or closing punctuation.
+function stripSafeTrailingSentencePunctuation(value: string): string {
+  if (value.length < 2) return value;
+  const last = value[value.length - 1] ?? "";
+  if (last !== "." && last !== "。" && last !== "!" && last !== "！") {
+    return value;
+  }
+  const before = value.slice(0, -1);
+  const lastToken = /\S+$/.exec(before)?.[0] ?? "";
+  if (
+    !lastToken ||
+    /https?:\/\//i.test(lastToken) ||
+    /[\/\\]/.test(lastToken) ||
+    /\d$/.test(lastToken)
+  ) {
+    return value;
+  }
+  const prevChar = before[before.length - 1] ?? "";
+  const prevCode = prevChar.codePointAt(0) ?? 0;
+  const isWordChar =
+    isCjk(prevCode) ||
+    (prevCode >= 65 && prevCode <= 90) ||
+    (prevCode >= 97 && prevCode <= 122);
+  return isWordChar ? before : value;
+}
 
+// Narrow allowlist of demonstrably lossless transformations for safe
+// near-duplicate comparison. Preserves ALL internal whitespace, internal
+// punctuation (commas, colons, semicolons, quotes, signs, slashes), and
+// Markdown link titles verbatim.
+function normalizeCoreForSafeFold(text: string): string {
+  const outer = normalizeOuterAndLineEndings(text);
+  const withoutLinkWrappers = rewriteMarkdownLinksLosslessly(outer);
   const unframed = withoutLinkWrappers
-    .trim()
     .replace(/^(?:[-*•]\s+|>\s+|#{1,6}\s+)/, "")
     .replace(FRAMING_PREFIXES, "")
-    .toLowerCase();
-
-  let core = "";
-  for (const char of unframed) {
-    const code = char.codePointAt(0) ?? 0;
-    if (
-      isCjk(code) ||
-      (code >= 48 && code <= 57) ||
-      (code >= 97 && code <= 122)
-    ) {
-      core += char;
-    }
-  }
-  return core;
+    .trim();
+  const withoutTrailingPunct = stripSafeTrailingSentencePunctuation(unframed);
+  return withoutTrailingPunct.toLowerCase();
 }
 
 function buildFeatures(text: string): {
   looseNorm: string;
   features: Set<string>;
 } {
-  const source = text.slice(0, RECALL_DEDUP_TEXT_CHARS).toLowerCase();
+  const source = text.toLowerCase();
   let looseNorm = "";
   const features = new Set<string>();
   let word = "";
@@ -548,6 +566,41 @@ function buildFeatures(text: string): {
   return { looseNorm, features };
 }
 
+function buildGuardProfile(text: string): GuardProfile {
+  const urlSig = extractUrlAndPathSignature(text);
+  const { looseNorm, features } = buildFeatures(text);
+  return {
+    raw: text,
+    outerNorm: normalizeOuterAndLineEndings(text),
+    coreNorm: normalizeCoreForSafeFold(text),
+    looseNorm,
+    features,
+    polarity: extractPolarityTokens(text),
+    urls: urlSig.urls,
+    linkTitles: urlSig.linkTitles,
+    domains: urlSig.domains,
+    paths: urlSig.paths,
+    versions: extractVersionTokens(urlSig.withoutUrls),
+    dateTimes: extractDateTimeTokens(urlSig.withoutUrls),
+    numerics: extractNumericTokens(urlSig.withoutUrls),
+    mentions: new Set(
+      matchAllNormalized(urlSig.withoutUrls, MENTION_RE, (m) =>
+        (m[1] ?? "").toLowerCase(),
+      ),
+    ),
+    backticks: new Set(
+      matchAllNormalized(urlSig.withoutUrls, BACKTICK_RE, (m) =>
+        (m[1] ?? "").trim(),
+      ),
+    ),
+    allWords: new Set(matchAllNormalized(text, ASCII_WORD_RE)),
+    techIdents: new Set(matchAllNormalized(urlSig.withoutUrls, TECH_IDENT_RE)),
+    capWords: new Set(
+      matchAllNormalized(urlSig.withoutUrls, CAPITALIZED_WORD_RE),
+    ),
+  };
+}
+
 function isStrictTokenSubset(
   left: ReadonlySet<string>,
   right: ReadonlySet<string>,
@@ -560,16 +613,11 @@ function isStrictTokenSubset(
   return true;
 }
 
-/**
- * Deterministic P0 hard-guard for near-duplicate recall folding.
- *
- * Compares raw memory texts before allowing any fold. When `hardBlocked` is
- * true, a future semantic layer (P1a) MUST NOT override the block. When two
- * non-identical texts cannot be reliably proven equivalent, this fails closed
- * and keeps both.
- */
-export function evaluateHardGuard(a: string, b: string): HardGuardDecision {
-  if (a === b || normalizeExactWhitespace(a) === normalizeExactWhitespace(b)) {
+function evaluateHardGuardProfiles(
+  left: GuardProfile,
+  right: GuardProfile,
+): HardGuardDecision {
+  if (left.raw === right.raw || left.outerNorm === right.outerNorm) {
     return {
       allowFold: true,
       hardBlocked: false,
@@ -578,62 +626,34 @@ export function evaluateHardGuard(a: string, b: string): HardGuardDecision {
     };
   }
 
-  if (
-    a.length > RECALL_DEDUP_TEXT_CHARS ||
-    b.length > RECALL_DEDUP_TEXT_CHARS
-  ) {
-    return {
-      allowFold: false,
-      hardBlocked: true,
-      reason: "oversized_text",
-      reasons: ["oversized_text"],
-    };
-  }
-
   const reasons: HardGuardBlockReason[] = [];
 
-  if (!multisetEquals(extractPolarityTokens(a), extractPolarityTokens(b))) {
+  if (!multisetEquals(left.polarity, right.polarity)) {
     reasons.push("negation_or_auth_mismatch");
   }
 
-  const aUrls = extractUrlAndPathSignature(a);
-  const bUrls = extractUrlAndPathSignature(b);
   if (
-    !setEquals(aUrls.urls, bUrls.urls) ||
-    !setEquals(aUrls.domains, bUrls.domains) ||
-    !setEquals(aUrls.paths, bUrls.paths)
+    !setEquals(left.urls, right.urls) ||
+    !multisetEquals(left.linkTitles, right.linkTitles) ||
+    !setEquals(left.domains, right.domains) ||
+    !setEquals(left.paths, right.paths)
   ) {
     reasons.push("url_or_path_mismatch");
   }
 
-  if (
-    !multisetEquals(
-      extractVersionTokens(aUrls.withoutUrls),
-      extractVersionTokens(bUrls.withoutUrls),
-    )
-  ) {
+  if (!multisetEquals(left.versions, right.versions)) {
     reasons.push("version_mismatch");
   }
 
-  if (
-    !multisetEquals(
-      extractDateTimeTokens(aUrls.withoutUrls),
-      extractDateTimeTokens(bUrls.withoutUrls),
-    )
-  ) {
+  if (!multisetEquals(left.dateTimes, right.dateTimes)) {
     reasons.push("date_or_time_mismatch");
   }
 
-  if (
-    !multisetEquals(
-      extractNumericTokens(aUrls.withoutUrls),
-      extractNumericTokens(bUrls.withoutUrls),
-    )
-  ) {
+  if (!multisetEquals(left.numerics, right.numerics)) {
     reasons.push("numeric_or_unit_mismatch");
   }
 
-  if (hasSubjectOrEntityMismatch(a, b, aUrls.withoutUrls, bUrls.withoutUrls)) {
+  if (hasSubjectOrEntityMismatch(left, right)) {
     reasons.push("subject_or_entity_mismatch");
   }
 
@@ -646,9 +666,7 @@ export function evaluateHardGuard(a: string, b: string): HardGuardDecision {
     };
   }
 
-  const coreA = normalizeCoreForSafeFold(a);
-  const coreB = normalizeCoreForSafeFold(b);
-  if (coreA.length > 0 && coreA === coreB) {
+  if (left.coreNorm.length > 0 && left.coreNorm === right.coreNorm) {
     return {
       allowFold: true,
       hardBlocked: false,
@@ -658,9 +676,10 @@ export function evaluateHardGuard(a: string, b: string): HardGuardDecision {
   }
 
   if (
-    coreA.length > 0 &&
-    coreB.length > 0 &&
-    (coreA.includes(coreB) || coreB.includes(coreA))
+    left.coreNorm.length > 0 &&
+    right.coreNorm.length > 0 &&
+    (left.coreNorm.includes(right.coreNorm) ||
+      right.coreNorm.includes(left.coreNorm))
   ) {
     return {
       allowFold: false,
@@ -670,9 +689,7 @@ export function evaluateHardGuard(a: string, b: string): HardGuardDecision {
     };
   }
 
-  const featuresA = buildFeatures(a).features;
-  const featuresB = buildFeatures(b).features;
-  if (isStrictTokenSubset(featuresA, featuresB)) {
+  if (isStrictTokenSubset(left.features, right.features)) {
     return {
       allowFold: false,
       hardBlocked: true,
@@ -687,6 +704,42 @@ export function evaluateHardGuard(a: string, b: string): HardGuardDecision {
     reason: "unverifiable_difference",
     reasons: ["unverifiable_difference"],
   };
+}
+
+/**
+ * Deterministic P0 hard-guard for near-duplicate recall folding.
+ *
+ * Enforces the size cap before profiling. Compares raw memory texts before
+ * allowing any fold. When `hardBlocked` is true, a future semantic layer (P1a)
+ * MUST NOT override the block. When two non-identical texts cannot be reliably
+ * proven equivalent, this fails closed and keeps both.
+ */
+export function evaluateHardGuard(a: string, b: string): HardGuardDecision {
+  if (
+    a.length > RECALL_DEDUP_TEXT_CHARS ||
+    b.length > RECALL_DEDUP_TEXT_CHARS
+  ) {
+    return {
+      allowFold: false,
+      hardBlocked: true,
+      reason: "oversized_text",
+      reasons: ["oversized_text"],
+    };
+  }
+
+  if (
+    a === b ||
+    normalizeOuterAndLineEndings(a) === normalizeOuterAndLineEndings(b)
+  ) {
+    return {
+      allowFold: true,
+      hardBlocked: false,
+      reason: "exact_duplicate",
+      reasons: [],
+    };
+  }
+
+  return evaluateHardGuardProfiles(buildGuardProfile(a), buildGuardProfile(b));
 }
 
 export function canSafelyFoldNearDuplicate(a: string, b: string): boolean {
@@ -705,10 +758,12 @@ function jaccardAtLeast(left: Set<string>, right: Set<string>): boolean {
 }
 
 function isNearDuplicateCandidate(
-  candidate: TextProfile,
-  kept: TextProfile,
+  candidate: GuardProfile,
+  kept: GuardProfile,
 ): boolean {
-  if (candidate.exactNorm === kept.exactNorm) return true;
+  if (candidate.raw === kept.raw || candidate.outerNorm === kept.outerNorm) {
+    return true;
+  }
   if (candidate.coreNorm.length > 0 && candidate.coreNorm === kept.coreNorm) {
     return true;
   }
@@ -730,17 +785,6 @@ function isNearDuplicateCandidate(
     return true;
   }
   return jaccardAtLeast(candidate.features, kept.features);
-}
-
-function profileText(text: string): TextProfile {
-  const { looseNorm, features } = buildFeatures(text);
-  return {
-    raw: text,
-    exactNorm: normalizeExactWhitespace(text),
-    coreNorm: normalizeCoreForSafeFold(text),
-    looseNorm,
-    features,
-  };
 }
 
 function readText(item: unknown): string | undefined {
@@ -771,7 +815,7 @@ export function deduplicateRecallResultsWithStats<T>(
 
   const scan = Math.min(results.length, RECALL_DEDUP_SCAN_LIMIT);
   const kept: T[] = [];
-  const profiles: TextProfile[] = [];
+  const profiles: GuardProfile[] = [];
   const protectedByReason: Partial<Record<HardGuardBlockReason, number>> = {};
   let candidates = 0;
   let folded = 0;
@@ -786,13 +830,21 @@ export function deduplicateRecallResultsWithStats<T>(
       kept.push(item);
       continue;
     }
-    const profile = profileText(text);
+
+    // Check size cap BEFORE profiling so oversized texts are always kept
+    // without spending work scanning unbounded strings.
+    if (text.length > RECALL_DEDUP_TEXT_CHARS) {
+      kept.push(item);
+      continue;
+    }
+
+    const profile = buildGuardProfile(text);
     let foldDecision: HardGuardDecision | undefined;
     let firstBlockReason: HardGuardBlockReason | undefined;
 
     for (const prior of profiles) {
       if (!isNearDuplicateCandidate(profile, prior)) continue;
-      const decision = evaluateHardGuard(profile.raw, prior.raw);
+      const decision = evaluateHardGuardProfiles(profile, prior);
       if (decision.allowFold) {
         foldDecision = decision;
         break;

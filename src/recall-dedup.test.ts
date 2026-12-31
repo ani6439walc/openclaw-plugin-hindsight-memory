@@ -57,7 +57,7 @@ function expectProtectedInBothOrders(
 }
 
 describe("evaluateHardGuard", () => {
-  it("allows exact duplicates (strict and whitespace/line-ending normalized)", () => {
+  it("allows exact duplicates (strict and outer whitespace/line-ending normalized only)", () => {
     const exact = evaluateHardGuard("same memory", "same memory");
     expect(exact).toEqual({
       allowFold: true,
@@ -67,7 +67,7 @@ describe("evaluateHardGuard", () => {
     });
 
     const whitespace = evaluateHardGuard(
-      "  line one\r\n  line   two  ",
+      "  line one\r\nline two  ",
       "line one\nline two",
     );
     expect(whitespace).toEqual({
@@ -78,8 +78,8 @@ describe("evaluateHardGuard", () => {
     });
   });
 
-  it("allows safe near-duplicates with trivial punctuation, case, or framing prefix differences", () => {
-    const punct = evaluateHardGuard("Hello, World!", "  hello   world. ");
+  it("allows safe near-duplicates with trivial case, trailing sentence punctuation, or framing prefix differences", () => {
+    const punct = evaluateHardGuard("Hello world", "  hello world. ");
     expect(punct).toEqual({
       allowFold: true,
       hardBlocked: false,
@@ -119,12 +119,60 @@ describe("evaluateHardGuard", () => {
     );
   });
 
-  it("blocks oversized text past the scan cap as hardBlocked", () => {
+  it("blocks oversized text past the scan cap as hardBlocked before profiling (including identical oversized strings)", () => {
     const prefix = "m".repeat(RECALL_DEDUP_TEXT_CHARS);
     expectProtectedInBothOrders(
       `${prefix} tail-a`,
       `${prefix} tail-b`,
       "oversized_text",
+    );
+    expectProtectedInBothOrders(
+      `${prefix} same-tail`,
+      `${prefix} same-tail`,
+      "oversized_text",
+    );
+  });
+});
+
+describe("Round 1 Gate regression tests (both orders)", () => {
+  it("keeps interior whitespace differences in paths", () => {
+    expectProtectedInBothOrders(
+      "/data/team files/report",
+      "/data/team  files/report",
+      "unverifiable_difference",
+      { expectHardBlocked: false },
+    );
+  });
+
+  it("keeps Unicode minus (U+2212) sign differences", () => {
+    expectProtectedInBothOrders(
+      "Sensor offset is 5 degrees",
+      "Sensor offset is −5 degrees",
+      "numeric_or_unit_mismatch",
+    );
+  });
+
+  it("keeps internal Chinese comma differences that alter negation scope", () => {
+    expectProtectedInBothOrders(
+      "不是所有節點都停用",
+      "不是，所有節點都停用",
+      "additive_info",
+    );
+  });
+
+  it("keeps bare URLs whose trailing punctuation boundary is ambiguous", () => {
+    expectProtectedInBothOrders(
+      "https://example.test/snapshot",
+      "https://example.test/snapshot.",
+      "url_or_path_mismatch",
+    );
+  });
+
+  it("keeps Markdown links with the same label and URL but different titles", () => {
+    expectProtectedInBothOrders(
+      '[label](https://example.test/guide "staging walkthrough with disposable fixtures only")',
+      '[label](https://example.test/guide "production handbook for live customer records")',
+      "url_or_path_mismatch",
     );
   });
 });
@@ -353,9 +401,9 @@ describe("P0 hard-guard conflict protection (both orders)", () => {
 describe("deduplicateRecallResults", () => {
   it("collapses exact duplicates and safe near-duplicates while keeping earliest rank", () => {
     const results = deduplicateRecallResults([
-      { id: "first", text: "Hello, World!" },
+      { id: "first", text: "Hello world!" },
       { id: "second", text: "hello world" },
-      { id: "third", text: "  HELLO   world. " },
+      { id: "third", text: "  HELLO world. " },
     ]);
     expect(results.map((item) => item.id)).toEqual(["first"]);
   });
@@ -443,7 +491,7 @@ describe("deduplicateRecallResults", () => {
   it("folds lossless markdown URL wrappers and keeps distinct punctuation or balanced parentheses", () => {
     const angleWrapped = deduplicateRecallResults([
       { id: "bare", text: `${ENGLISH} https://example.com/a` },
-      { id: "angle", text: `${ENGLISH} <https://example.com/a>.` },
+      { id: "angle", text: `${ENGLISH} <https://example.com/a>` },
     ]);
     expect(angleWrapped.map((item) => item.id)).toEqual(["bare"]);
 
@@ -501,29 +549,24 @@ describe("deduplicateRecallResults", () => {
     ]);
   });
 
-  it("drops an optional markdown title and keeps each adjacent link", () => {
+  it("preserves markdown link titles and keeps each adjacent link distinct", () => {
     for (const title of ['"Operations"', "'Operations'", "(Operations)"]) {
-      const titled = deduplicateRecallResults([
-        { id: "bare", text: `${ENGLISH} https://example.test/runbook` },
-        {
-          id: "titled",
-          text: `${ENGLISH} [Runbook](https://example.test/runbook ${title})`,
-        },
-      ]);
-      expect(titled.map((item) => item.id)).toEqual(["bare"]);
+      const bare = `${ENGLISH} https://example.test/runbook`;
+      const titled = `${ENGLISH} [Runbook](https://example.test/runbook ${title})`;
+      expectProtectedInBothOrders(bare, titled, "url_or_path_mismatch");
     }
 
-    const angled = deduplicateRecallResults([
+    const angledSameTitle = deduplicateRecallResults([
       {
         id: "plain",
-        text: `${ENGLISH} [Runbook](https://example.test/runbook?q=1?)`,
+        text: `${ENGLISH} [Runbook](https://example.test/runbook?q=1? "Ops")`,
       },
       {
         id: "angle",
         text: `${ENGLISH} [Runbook](<https://example.test/runbook?q=1?> "Ops")`,
       },
     ]);
-    expect(angled.map((item) => item.id)).toEqual(["plain"]);
+    expect(angledSameTitle.map((item) => item.id)).toEqual(["plain"]);
 
     const adjacent = deduplicateRecallResults([
       {
@@ -538,15 +581,12 @@ describe("deduplicateRecallResults", () => {
     expect(adjacent.map((item) => item.id)).toEqual(["hyphen", "plain"]);
   });
 
-  it("ignores a URL inside a markdown title and still reads the next link", () => {
-    const titled = deduplicateRecallResults([
-      { id: "bare", text: `${ENGLISH} https://example.test/runbook` },
-      {
-        id: "title-url",
-        text: `${ENGLISH} [Runbook](https://example.test/runbook "See https://example.test/ops")`,
-      },
-    ]);
-    expect(titled.map((item) => item.id)).toEqual(["bare"]);
+  it("keeps a markdown link with a title distinct from a bare URL and still reads the next link", () => {
+    expectProtectedInBothOrders(
+      `${ENGLISH} https://example.test/runbook`,
+      `${ENGLISH} [Runbook](https://example.test/runbook "See https://example.test/ops")`,
+      "url_or_path_mismatch",
+    );
 
     const adjacent = deduplicateRecallResults([
       {
