@@ -38,6 +38,7 @@ import * as log from "./logger.js";
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { recallDates } from "./recall-dates.js";
 import { deduplicateRecallResultsWithStats } from "./recall-dedup.js";
+import { deduplicateRecallResultsSemantic } from "./recall-semantic-dedup.js";
 import {
   DECISION_CONTEXT_MAX_CHARS,
   DECISION_CONTEXT_MAX_TOTAL_CHARS,
@@ -570,10 +571,38 @@ export function createRecall(
 
       // Fold exact and hard-guard-verified near-duplicates before the topK cap
       // so repeated copies cannot crowd out later distinct results.
-      const { results: folded, stats: dedupStats } =
-        deduplicateRecallResultsWithStats(response.results);
+      const p0Dedup = deduplicateRecallResultsWithStats(response.results);
+      let folded = p0Dedup.results;
+      const dedupStats = p0Dedup.stats;
       if (dedupStats.folded > 0 || dedupStats.protected > 0) {
         debug(`[Hindsight] Recall dedup: ${JSON.stringify(dedupStats)}`);
+      }
+      if (pluginConfig.recall.semanticDedup.enabled) {
+        const semanticBudgetMs = Math.min(
+          pluginConfig.recall.semanticDedup.totalBudgetMs,
+          Math.max(0, remainingBudgetMs() - 250),
+        );
+        const semanticDedup = await deduplicateRecallResultsSemantic(
+          response.results,
+          {
+            p0Baseline: p0Dedup,
+            config: pluginConfig.recall.semanticDedup,
+            decisions: api.runtime?.decisions,
+            agentId: resolvedCtxForRecall?.agentId,
+            signal,
+            totalBudgetMs: semanticBudgetMs,
+            assertCurrent,
+          },
+        );
+        if (!isCurrentRecall()) {
+          cancelStage();
+          return null;
+        }
+        assertCurrent();
+        folded = semanticDedup.results;
+        debug(
+          `[Hindsight] Recall semantic dedup: ${JSON.stringify(semanticDedup.telemetry)}`,
+        );
       }
       const results = pluginConfig.recall.topK
         ? folded.slice(0, pluginConfig.recall.topK)

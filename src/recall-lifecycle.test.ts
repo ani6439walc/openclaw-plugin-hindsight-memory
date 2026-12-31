@@ -1956,4 +1956,198 @@ describe("automatic recall service lifecycle", () => {
       }),
     );
   });
+
+  it("runs semantic dedup in shadow mode without altering injected recall output and logs de-identified telemetry", async () => {
+    await service.stop();
+    const debugLogs: string[] = [];
+    const evaluate = vi.fn(async () => ({
+      status: "ok" as const,
+      result: {
+        model: "fixture",
+        answers: {
+          semantic_near_duplicate: {
+            type: "choice" as const,
+            choice: "equivalent",
+            probabilities: { equivalent: 0.96 },
+            confidence: 0.96,
+          },
+        },
+        usage: { inputTokens: 80, outputTokens: 12 },
+      },
+      provenance: {
+        providerId: "fixture",
+        rubricVersion: "1",
+        runtimeGeneration: "fixture",
+      },
+    }));
+    api = {
+      ...api,
+      runtime: { decisions: { evaluate } as DecisionRuntimeV1 },
+      pluginConfig: {
+        ...api.pluginConfig,
+        logging: { level: "debug" },
+        recall: {
+          ...api.pluginConfig?.recall,
+          topK: 2,
+          semanticDedup: { enabled: true, mode: "shadow" },
+        },
+      },
+      logger: {
+        info: (message: string) => debugLogs.push(message),
+        warn: () => {},
+        error: () => {},
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    const paraphraseA = "主人每天早晨都會喝手沖黑咖啡來提神醒腦";
+    const paraphraseB = "使用者每天早晨都會喝手沖黑咖啡幫助提神";
+    const distinct =
+      "proxmox pve cluster quorum depends on corosync ring0 and fences a lost node after the token timeout";
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        { id: "m1", text: paraphraseA, type: "observation" },
+        { id: "m2", text: paraphraseB, type: "observation" },
+        { id: "m3", text: distinct, type: "observation" },
+      ],
+    } as never);
+    const block = (await run())?.prependContext ?? "";
+    // Shadow mode MUST NOT alter actual recall output (keeps m1 and m2 under topK=2)
+    expect(block).toContain(paraphraseA);
+    expect(block).toContain(paraphraseB);
+    expect(block).not.toContain(distinct);
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    const telemetryLine = debugLogs.find((line) =>
+      line.includes("Recall semantic dedup:"),
+    );
+    expect(telemetryLine).toBeDefined();
+    expect(telemetryLine).toContain('"mode":"shadow"');
+    expect(telemetryLine).toContain('"shadowWouldFold":1');
+    expect(telemetryLine).toContain('"semanticFolded":0');
+    expect(telemetryLine).not.toContain("手沖黑咖啡");
+  });
+
+  it("folds approved semantic duplicates in active mode and backfills topK while leaving needs_memory_recall unchanged", async () => {
+    await service.stop();
+    const evaluate = vi.fn(
+      async (
+        batch: Parameters<DecisionRuntimeV1["evaluate"]>[0],
+        opts: Parameters<DecisionRuntimeV1["evaluate"]>[1],
+      ) => {
+        if (opts.purpose === "hindsight.auto_recall_gate") {
+          expect(batch.questions).toHaveProperty("needs_memory_recall");
+          return decisionAnswer({ type: "boolean", probabilityTrue: 0.92 });
+        }
+        expect(opts.purpose).toBe("hindsight.recall_semantic_dedup");
+        return {
+          status: "ok" as const,
+          result: {
+            model: "fixture",
+            answers: {
+              semantic_near_duplicate: {
+                type: "choice" as const,
+                choice: "equivalent",
+                probabilities: { equivalent: 0.95 },
+                confidence: 0.95,
+              },
+            },
+          },
+          provenance: {
+            providerId: "fixture",
+            rubricVersion: "1",
+            runtimeGeneration: "fixture",
+          },
+        };
+      },
+    );
+    api = {
+      ...api,
+      runtime: { decisions: { evaluate } as DecisionRuntimeV1 },
+      pluginConfig: {
+        ...api.pluginConfig,
+        recall: {
+          ...api.pluginConfig?.recall,
+          topK: 2,
+          decision: { enabled: true, threshold: 0.5 },
+          semanticDedup: { enabled: true, mode: "active", threshold: 0.85 },
+        },
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    const paraphraseA = "主人每天早晨都會喝手沖黑咖啡來提神醒腦";
+    const paraphraseB = "使用者每天早晨都會喝手沖黑咖啡幫助提神";
+    const distinct =
+      "proxmox pve cluster quorum depends on corosync ring0 and fences a lost node after the token timeout";
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        { id: "m1", text: paraphraseA, type: "observation" },
+        { id: "m2", text: paraphraseB, type: "observation" },
+        { id: "m3", text: distinct, type: "observation" },
+      ],
+    } as never);
+    const block = (await run())?.prependContext ?? "";
+    expect(block).toContain(paraphraseA);
+    expect(block).not.toContain(paraphraseB);
+    expect(block).toContain(distinct);
+    expect(evaluate).toHaveBeenCalledTimes(2);
+    expect(emit.mock.calls.map(([e]) => e.data)).toContainEqual(
+      expect.objectContaining({
+        kind: "hindsight-memory.decision",
+        state: "completed",
+        outcome: "allow",
+        probability: 0.92,
+      }),
+    );
+  });
+
+  it("never lets active semantic dedup override a P0 hard-guard protected pair", async () => {
+    await service.stop();
+    const evaluate = vi.fn(async () => ({
+      status: "ok" as const,
+      result: {
+        model: "fixture",
+        answers: {
+          semantic_near_duplicate: {
+            type: "choice" as const,
+            choice: "equivalent",
+            probabilities: { equivalent: 1.0 },
+            confidence: 1.0,
+          },
+        },
+      },
+      provenance: {
+        providerId: "fixture",
+        rubricVersion: "1",
+        runtimeGeneration: "fixture",
+      },
+    }));
+    api = {
+      ...api,
+      runtime: { decisions: { evaluate } as DecisionRuntimeV1 },
+      pluginConfig: {
+        ...api.pluginConfig,
+        recall: {
+          ...api.pluginConfig?.recall,
+          topK: 2,
+          semanticDedup: { enabled: true, mode: "active", threshold: 0.5 },
+        },
+      },
+    };
+    plugin.register!(api);
+    await service.start();
+    const approve = "主人同意部署 OpenClaw 新版本到正式環境 wei-framework 節點";
+    const reject =
+      "主人不同意部署 OpenClaw 新版本到正式環境 wei-framework 節點";
+    vi.spyOn(HindsightClient.prototype, "recall").mockResolvedValue({
+      results: [
+        { id: "approve", text: approve, type: "world" },
+        { id: "reject", text: reject, type: "observation" },
+      ],
+    } as never);
+    const block = (await run())?.prependContext ?? "";
+    expect(block).toContain(approve);
+    expect(block).toContain(reject);
+    expect(evaluate).not.toHaveBeenCalled();
+  });
 });

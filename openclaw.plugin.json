@@ -211,6 +211,52 @@
                 "description": "Optional model reference. Defaults to the current run model, then the agent primary."
               }
             }
+          },
+          "semanticDedup": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Bounded semantic near-duplicate judgment via OpenClaw Decision Runtime. Runs only on pairs not blocked by the P0 hard-guard and fails closed.",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": false,
+                "description": "Enable bounded semantic near-duplicate judgment after P0 hard-guard filtering."
+              },
+              "mode": {
+                "type": "string",
+                "enum": ["shadow", "active"],
+                "default": "shadow",
+                "description": "Shadow mode records P2 telemetry without altering recalled results; active mode folds approved semantic duplicates before topK."
+              },
+              "threshold": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0.85,
+                "description": "Minimum Decision confidence required to approve semantic folding."
+              },
+              "maxPairs": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16,
+                "default": 4,
+                "description": "Maximum candidate pairs evaluated per recall."
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 10000,
+                "default": 800,
+                "description": "Per-pair Decision timeout in milliseconds."
+              },
+              "totalBudgetMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 15000,
+                "default": 1500,
+                "description": "Total time budget in milliseconds across all semantic dedup pairs in one recall."
+              }
+            }
           }
         }
       },
@@ -344,6 +390,32 @@
     "recall.summary.model": {
       "label": "Recall Summary Model",
       "placeholder": "provider/model"
+    },
+    "recall.semanticDedup": {
+      "label": "Recall Semantic Near-Duplicate Judgment"
+    },
+    "recall.semanticDedup.enabled": {
+      "label": "Enable Semantic Near-Duplicate Judgment"
+    },
+    "recall.semanticDedup.mode": {
+      "label": "Semantic Dedup Mode",
+      "placeholder": "shadow (default) or active"
+    },
+    "recall.semanticDedup.threshold": {
+      "label": "Semantic Dedup Confidence Threshold",
+      "placeholder": "0.85 (default)"
+    },
+    "recall.semanticDedup.maxPairs": {
+      "label": "Semantic Dedup Max Pairs",
+      "placeholder": "4 (default)"
+    },
+    "recall.semanticDedup.timeoutMs": {
+      "label": "Semantic Dedup Per-Pair Timeout (ms)",
+      "placeholder": "800 (default)"
+    },
+    "recall.semanticDedup.totalBudgetMs": {
+      "label": "Semantic Dedup Total Budget (ms)",
+      "placeholder": "1500 (default)"
     },
     "retain.everyNTurns": {
       "label": "Retain Every N Turns",
