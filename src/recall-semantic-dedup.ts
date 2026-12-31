@@ -40,14 +40,14 @@ const SEMANTIC_DEDUP_QUESTIONS = {
   [QUESTION_KEY]: {
     type: "choice",
     instructions:
-      "Compare two recalled memory entries (higherRank and lowerRank) from the same memory bank. Determine whether lowerRank can be safely folded into higherRank without losing information or hiding contradictions.",
+      "Compare two recalled memory entries (higherRank and lowerRank) from the same memory bank. Determine whether lowerRank is strictly equivalent to higherRank with NO contradiction, NO new substantive information, and NO superseding/replacement relationship, so lowerRank can be safely folded into higherRank. Superseding or updated memories are never foldable and must keep both entries.",
     criteria: {
       equivalent:
-        "Both memories state the same underlying fact or preference (paraphrase or translation) with NO contradiction and NO new substantive detail in lowerRank.",
+        "Both memories state the exact same underlying fact or preference (paraphrase or translation) with NO contradiction, NO new substantive detail in either entry, and NO superseding/update relationship.",
       supersedes:
-        "higherRank explicitly supersedes lowerRank on the exact same topic with no remaining distinct facts worth keeping from lowerRank.",
+        "One memory updates, replaces, or supersedes the other on the same topic (in either rank order). Non-foldable: both memories must be kept.",
       keep_both:
-        "Any contradiction, ambiguity, different entity/scope/condition, new or additive information in either entry, or any uncertainty. When in doubt, choose keep_both.",
+        "Any contradiction, superseding/update relationship, ambiguity, different entity/scope/condition, new or additive information in either entry, or any uncertainty. When in doubt, choose keep_both.",
     },
   },
 } satisfies DecisionBatch["questions"];
@@ -140,7 +140,7 @@ export type SemanticDedupPairOutcome =
       status: "fold";
       allowFold: true;
       hardBlocked: false;
-      verdict: Exclude<SemanticDedupVerdict, "keep_both">;
+      verdict: "equivalent";
       confidence: number;
       latencyMs: number;
       tokenUsage: SemanticDedupTokenUsage | null;
@@ -149,7 +149,7 @@ export type SemanticDedupPairOutcome =
       status: "keep_both";
       allowFold: false;
       hardBlocked: false;
-      verdict: "keep_both";
+      verdict: "keep_both" | "supersedes";
       confidence: number;
       latencyMs: number;
       tokenUsage: SemanticDedupTokenUsage | null;
@@ -590,19 +590,22 @@ async function evaluateSemanticPairInternal(
     };
   }
 
-  if (answer.choice === "keep_both") {
+  // Only strictly equivalent pairs may be folded. Superseding/updated memories
+  // must always retain both entries (never counted in shadowWouldFold or folded
+  // in active mode).
+  if (answer.choice === "keep_both" || answer.choice === "supersedes") {
     return {
       status: "keep_both",
       allowFold: false,
       hardBlocked: false,
-      verdict: "keep_both",
+      verdict: answer.choice,
       confidence: rawConfidence,
       latencyMs,
       tokenUsage,
     };
   }
 
-  if (answer.choice !== "equivalent" && answer.choice !== "supersedes") {
+  if (answer.choice !== "equivalent") {
     return {
       status: "fail_closed",
       allowFold: false,
@@ -628,7 +631,7 @@ async function evaluateSemanticPairInternal(
     status: "fold",
     allowFold: true,
     hardBlocked: false,
-    verdict: answer.choice,
+    verdict: "equivalent",
     confidence: rawConfidence,
     latencyMs,
     tokenUsage,

@@ -512,7 +512,7 @@ describe("shadow mode vs active mode", () => {
     expect(serialized).not.toMatch(/falseMerge|precision|recallRate/i);
   });
 
-  it("active mode folds approved equivalent/supersedes pairs, preserves rank order, and does not mutate input", async () => {
+  it("active mode folds approved equivalent pairs, preserves rank order, and does not mutate input", async () => {
     const input = [
       { id: "m1", text: EN_PARAPHRASE_A },
       { id: "m2", text: EN_PARAPHRASE_B },
@@ -520,7 +520,7 @@ describe("shadow mode vs active mode", () => {
     ];
     const snapshot = structuredClone(input);
     const decisions = makeMockDecisions(async () =>
-      choiceOutcome("supersedes", 0.91),
+      choiceOutcome("equivalent", 0.91),
     );
 
     const active = await deduplicateRecallResultsSemantic(input, {
@@ -540,6 +540,109 @@ describe("shadow mode vs active mode", () => {
     expect(active.telemetry.shadowWouldFold).toBe(0);
     expect(active.telemetry.divergenceVsBaseline).toBe(1);
     expect(active.telemetry.tokenUsage).toBeNull();
+  });
+
+  it("NEVER folds supersedes verdicts in either rank ordering across both shadow and active modes", async () => {
+    const supersedesPairs = [
+      {
+        label: "zh-TW newer vs older",
+        newer: "主人日常早晨飲品改用深焙手沖咖啡",
+        older: "主人日常早晨飲品原本喝淺焙手沖咖啡",
+      },
+      {
+        label: "EN newer vs older",
+        newer: "the owner daily morning coffee routine uses dark roast brew",
+        older: "the owner daily morning coffee routine used light roast brew",
+      },
+    ];
+
+    for (const pair of supersedesPairs) {
+      for (const [first, second] of [
+        [pair.newer, pair.older],
+        [pair.older, pair.newer],
+      ] as const) {
+        const pairDecisions = makeMockDecisions(async () =>
+          choiceOutcome("supersedes", 1.0, {
+            inputTokens: 90,
+            outputTokens: 12,
+          }),
+        );
+        const pairOutcome = await evaluateSemanticNearDuplicatePair(
+          first,
+          second,
+          {
+            decisions: pairDecisions,
+            agentId: "main",
+            threshold: 0.85,
+            timeoutMs: 800,
+          },
+        );
+        expect(pairOutcome.status).toBe("keep_both");
+        expect(pairOutcome.allowFold).toBe(false);
+        expect(pairOutcome.hardBlocked).toBe(false);
+        if (pairOutcome.status === "keep_both") {
+          expect(pairOutcome.verdict).toBe("supersedes");
+          expect(pairOutcome.confidence).toBe(1.0);
+        }
+
+        // Verify prompt criteria explicitly marks supersedes as non-foldable.
+        const [batch] = (pairDecisions.evaluate as ReturnType<typeof vi.fn>)
+          .mock.calls[0] as [
+          {
+            questions: {
+              semantic_near_duplicate: {
+                instructions: string;
+                criteria: Record<string, string>;
+              };
+            };
+          },
+        ];
+        expect(batch.questions.semantic_near_duplicate.instructions).toMatch(
+          /never foldable|no superseding/i,
+        );
+        expect(
+          batch.questions.semantic_near_duplicate.criteria.supersedes,
+        ).toMatch(/non-foldable|must be kept/i);
+        expect(
+          batch.questions.semantic_near_duplicate.criteria.equivalent,
+        ).toMatch(/no superseding/i);
+
+        for (const mode of ["shadow", "active"] as const) {
+          const decisions = makeMockDecisions(async () =>
+            choiceOutcome("supersedes", 1.0),
+          );
+          const out = await deduplicateRecallResultsSemantic(
+            [
+              { id: "first", text: first },
+              { id: "second", text: second },
+            ],
+            {
+              config: {
+                ...DEFAULT_SEMANTIC_DEDUP_CONFIG,
+                enabled: true,
+                mode,
+              },
+              decisions,
+              agentId: "main",
+            },
+          );
+          expect(out.results.map((r) => r.id)).toEqual(["first", "second"]);
+          expect(out.telemetry.mode).toBe(mode);
+          expect(out.telemetry.semanticEvaluated).toBe(1);
+          expect(out.telemetry.semanticFolded).toBe(0);
+          expect(out.telemetry.shadowWouldFold).toBe(0);
+          expect(out.telemetry.divergenceVsBaseline).toBe(0);
+          expect(out.telemetry.failuresOrTimeouts).toEqual({
+            timeout: 0,
+            unavailable: 0,
+            low_confidence: 0,
+            budget_exceeded: 0,
+            aborted: 0,
+            error: 0,
+          });
+        }
+      }
+    }
   });
 
   it("prevents an alternate Active fold (A/C) from discarding C when B/C is P0 hard-blocked", async () => {
@@ -691,7 +794,7 @@ describe("shadow mode vs active mode", () => {
 describe("offline labeled positive/negative replay benchmark", () => {
   interface LabeledPair {
     id: string;
-    label: "positive_equivalent" | "positive_supersedes" | "negative_keep_both";
+    label: "positive_equivalent" | "negative_supersedes" | "negative_keep_both";
     a: string;
     b: string;
     mockVerdict: "equivalent" | "supersedes" | "keep_both";
@@ -718,19 +821,21 @@ describe("offline labeled positive/negative replay benchmark", () => {
     },
     {
       id: "zh-tw-supersedes",
-      label: "positive_supersedes",
+      label: "negative_supersedes",
       a: "主人日常早晨飲品改用深焙手沖咖啡",
       b: "主人日常早晨飲品原本喝淺焙手沖咖啡",
       mockVerdict: "supersedes",
       mockConfidence: 0.9,
+      expectHardBlocked: false,
     },
     {
       id: "en-supersedes",
-      label: "positive_supersedes",
+      label: "negative_supersedes",
       a: "the owner daily morning coffee routine uses dark roast brew",
       b: "the owner daily morning coffee routine used light roast brew",
       mockVerdict: "supersedes",
       mockConfidence: 0.89,
+      expectHardBlocked: false,
     },
     {
       id: "neg-zh-polarity",
@@ -770,46 +875,72 @@ describe("offline labeled positive/negative replay benchmark", () => {
     },
   ];
 
-  it("achieves 100% deterministic policy compliance across both orderings on the offline replay suite", async () => {
+  it("achieves 100% deterministic policy compliance across both orderings and both shadow/active modes on the offline replay suite", async () => {
     for (const testCase of benchmarkPairs) {
       for (const [first, second] of [
         [testCase.a, testCase.b],
         [testCase.b, testCase.a],
       ] as const) {
-        const decisions = makeMockDecisions(async () =>
+        const shadowDecisions = makeMockDecisions(async () =>
           choiceOutcome(testCase.mockVerdict, testCase.mockConfidence),
         );
-
-        const active = await deduplicateRecallResultsSemantic(
-          [
-            { id: "first", text: first },
-            { id: "second", text: second },
-          ],
-          {
-            config: {
-              ...DEFAULT_SEMANTIC_DEDUP_CONFIG,
-              enabled: true,
-              mode: "active",
-            },
-            decisions,
-            agentId: "main",
-          },
+        const activeDecisions = makeMockDecisions(async () =>
+          choiceOutcome(testCase.mockVerdict, testCase.mockConfidence),
         );
+        const items = [
+          { id: "first", text: first },
+          { id: "second", text: second },
+        ];
 
-        if (testCase.label === "negative_keep_both") {
+        const shadow = await deduplicateRecallResultsSemantic(items, {
+          config: {
+            ...DEFAULT_SEMANTIC_DEDUP_CONFIG,
+            enabled: true,
+            mode: "shadow",
+          },
+          decisions: shadowDecisions,
+          agentId: "main",
+        });
+
+        const active = await deduplicateRecallResultsSemantic(items, {
+          config: {
+            ...DEFAULT_SEMANTIC_DEDUP_CONFIG,
+            enabled: true,
+            mode: "active",
+          },
+          decisions: activeDecisions,
+          agentId: "main",
+        });
+
+        // Shadow mode never alters output.
+        expect(shadow.results.map((r) => r.id)).toEqual(["first", "second"]);
+        expect(shadow.telemetry.semanticFolded).toBe(0);
+
+        if (
+          testCase.label === "negative_keep_both" ||
+          testCase.label === "negative_supersedes"
+        ) {
           expect(active.results.map((r) => r.id)).toEqual(["first", "second"]);
           expect(active.telemetry.semanticFolded).toBe(0);
+          expect(shadow.telemetry.shadowWouldFold).toBe(0);
+          expect(shadow.telemetry.divergenceVsBaseline).toBe(0);
+          expect(active.telemetry.divergenceVsBaseline).toBe(0);
           if (testCase.expectHardBlocked) {
             expect(active.telemetry.semanticEvaluated).toBe(0);
+            expect(shadow.telemetry.semanticEvaluated).toBe(0);
             expect(active.telemetry.hardGuardBlocked).toBeGreaterThanOrEqual(1);
             expect(active.telemetry.p0Protected).toBeGreaterThanOrEqual(1);
           } else {
+            expect(active.telemetry.semanticEvaluated).toBe(1);
+            expect(shadow.telemetry.semanticEvaluated).toBe(1);
             expect(active.telemetry.hardGuardBlocked).toBe(0);
           }
         } else {
           expect(active.results.map((r) => r.id)).toEqual(["first"]);
           expect(active.telemetry.semanticFolded).toBe(1);
           expect(active.telemetry.semanticEvaluated).toBe(1);
+          expect(shadow.telemetry.shadowWouldFold).toBe(1);
+          expect(shadow.telemetry.semanticEvaluated).toBe(1);
         }
       }
     }
