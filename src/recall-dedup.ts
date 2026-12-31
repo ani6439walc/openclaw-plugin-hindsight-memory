@@ -1,18 +1,110 @@
-// Deterministic near-duplicate folding for recall results. Rank order is
-// preserved. Only the first scan window is compared; anything past it is
-// appended unchanged so a later topK slice can still fill from the tail.
+// Deterministic fail-closed recall deduplication with P0 hard-guard protection.
+// Rank order is preserved. Only the first scan window is compared; anything past
+// it is appended unchanged so a later topK slice can still fill from the tail.
 export const RECALL_DEDUP_SCAN_LIMIT = 64;
 export const RECALL_DEDUP_TEXT_CHARS = 1_500;
 const MIN_SUBSTRING_CHARS = 24;
 const MIN_WORD_CHARS = 2;
 
-const LEADING_TIMESTAMP =
-  /^(?:[[(]\s*)?(?:\d{4}-\d{2}-\d{2}(?:[t ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?|\d{4}年\d{1,2}月\d{1,2}日(?:\s*\d{1,2}:\d{2}(?::\d{2})?)?)(?:\s*[\])])?\s*/i;
-interface TextProfile {
-  norm: string;
-  features: Set<string>;
-  urls: Set<string>;
+export type HardGuardBlockReason =
+  | "oversized_text"
+  | "negation_or_auth_mismatch"
+  | "url_or_path_mismatch"
+  | "version_mismatch"
+  | "date_or_time_mismatch"
+  | "numeric_or_unit_mismatch"
+  | "subject_or_entity_mismatch"
+  | "additive_info"
+  | "unverifiable_difference";
+
+export type HardGuardReason =
+  "exact_duplicate" | "safe_near_duplicate" | HardGuardBlockReason;
+
+export interface HardGuardDecision {
+  allowFold: boolean;
+  /** True when a deterministic safety guard explicitly blocks folding (non-overridable by future semantic layers). */
+  hardBlocked: boolean;
+  reason: HardGuardReason;
+  /** All blocking reasons detected, ordered by priority. Empty when allowFold is true. */
+  reasons: readonly HardGuardBlockReason[];
 }
+
+export interface RecallDedupStats {
+  totalInput: number;
+  scanned: number;
+  candidates: number;
+  kept: number;
+  folded: number;
+  exactDuplicatesFolded: number;
+  safeNearDuplicatesFolded: number;
+  protected: number;
+  protectedByReason: Partial<Record<HardGuardBlockReason, number>>;
+}
+
+export interface DeduplicateRecallResult<T> {
+  results: T[];
+  stats: RecallDedupStats;
+}
+
+interface TextProfile {
+  raw: string;
+  exactNorm: string;
+  coreNorm: string;
+  looseNorm: string;
+  features: Set<string>;
+}
+
+const FRAMING_PREFIXES =
+  /^(?:(?:觀察到|經驗紀錄|經驗記錄|補充紀錄|補充記錄|補充說明|記憶紀錄|观察到|经验记录|补充记录|补充说明|记忆记录|noted that|observed that|recorded that|remembered that)\s*[:：,-]?\s*)+/i;
+
+const EN_POLARITY_RE =
+  /\b(?:not|no|never|none|nor|neither|nothing|nobody|nowhere|don't|doesn't|didn't|cannot|can't|won't|wouldn't|shouldn't|couldn't|mustn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|needn't|shan't|mightn't|without|revokes?|revoked|revoking|revocation|forbids?|forbade|forbidden|forbidding|den(?:y|ies|ied|ying|ial)|disables?|disabled|disabling|disallows?|disallowed|disallowing|disapproves?|disapproved|disapproval|unlike|dislikes?|disliked|rejects?|rejected|rejecting|rejection|cancels?|canceled|cancelled|canceling|cancelling|cancellation|prohibits?|prohibited|prohibiting|prohibition|bans?|banned|banning|blocks?|blocked|blocking|refuses?|refused|refusing|refusal|opposes?|opposed|opposing|withdraws?|withdrew|withdrawn|withdrawing|rescinds?|rescinded|rescinding|unauthori[sz]ed?|unapproved|suspends?|suspended|terminates?|terminated|stops?|stopped|false|off|opt-out|optout|allows?|allowed|allowing|approves?|approved|approving|approval|authori[sz]es?|authori[sz]ed|authori[sz]ing|authori[sz]ation|grants?|granted|granting|enables?|enabled|enabling|permits?|permitted|permitting|permission|likes?|liked|loves?|loved|prefers?|preferred|accepts?|accepted|agrees?|agreed|yes|true|on|always|must|required|mandatory|opt-in|optin)\b/gi;
+
+const ZH_POLARITY_MULTI_RE =
+  /禁止|取消|撤銷|撤销|拒絕|拒绝|停用|關閉|关闭|封鎖|封锁|解除|收回|廢止|废止|作廢|作废|駁回|驳回|反對|反对|否決|否决|終止|终止|暫停|暂停|刪除|删除|移除|討厭|讨厌|排斥|嫌棄|嫌弃|同意|喜歡|喜欢|允許|允许|授權|授权|核准|批准|啟用|启用|開啟|开启|開放|开放|接受|支持|贊成|赞成|可以|應該|应该|必須|必须|偏好|愛用|爱用/g;
+
+const ZH_NEGATION_CHAR_RE = /[不沒没無无非勿別别未否禁免]/g;
+
+const VERSION_SEMVER_RE = /\bv?\d+(?:\.\d+){1,3}(?:-[0-9a-z.-]+)?\b|\bv\d+\b/gi;
+const PR_ISSUE_RE = /(?:(?:pr|issue)\s*)?#\d+\b/gi;
+const HEX_SHA_RE =
+  /\b(?=[0-9a-f]{7,40}\b)(?=.*\d)(?=.*[a-f])[0-9a-f]{7,40}\b/gi;
+
+const ISO_DATE_TIME_RE =
+  /\b\d{4}-\d{1,2}-\d{1,2}(?:[t ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?\b/gi;
+const SLASH_DATE_RE = /\b(?:\d{4}\/\d{1,2}\/\d{1,2}|\d{1,2}\/\d{1,2})\b/g;
+const CJK_DATE_RE =
+  /(?:\d{4}年)?\d{1,2}月(?:\d{1,2}[日號号])?|[一二三四五六七八九十兩两]{1,3}月(?:[一二三四五六七八九十廿卅]{1,3}[日號号])?/g;
+const CLOCK_TIME_RE =
+  /\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*(?:am|pm))?\b|\b\d{1,2}\s*(?:am|pm)\b|(?:上午|下午|早上|晚上|中午|凌晨|傍晚)?(?:[0-9]{1,2}|[零一二三四五六七八九十兩两]{1,3})[點点](?:半|[0-9]{1,2}分?|[零一二三四五六七八九十]{1,3}分?)?/gi;
+const WEEKDAY_RE =
+  /\b(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\b|(?:週|周|星期|禮拜|礼拜)[一二三四五六日天末]/gi;
+const EN_MONTH_RE =
+  /\b(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b/gi;
+const DURATION_RE =
+  /\b\d+(?:\.\d+)?\s*(?:ms|secs?|seconds?|mins?|minutes?|hrs?|hours?|days?|wks?|weeks?|mos?|months?|yrs?|years?|s|m|h|d)\b|(?:[0-9]+|[一二三四五六七八九十百千萬兩两]+)\s*(?:毫秒|秒鐘|秒钟|秒|分鐘|分钟|分|小時|小时|天|日|週|周|星期|個月|个月|年)/gi;
+const RELATIVE_TIME_RE =
+  /\b(?:yesterday|today|tomorrow|tonight|now|currently|previously|recently|last\s+(?:night|week|month|year)|next\s+(?:week|month|year)|this\s+(?:morning|afternoon|evening|week|month|year)|ago|later|earlier)\b|前天|昨天|昨日|今天|今日|明天|明日|後天|后天|今晚|昨晚|明晚|上週|上周|這週|这周|本週|本周|下週|下周|上個月|上个月|這個月|这个月|下個月|下个月|去年|今年|明年|剛才|刚才|剛剛|刚刚|稍後|稍后|之前|之後|之后|以前|以後|以后/gi;
+
+const COMPARISON_OP_RE =
+  />=|<=|!==|!=|===|==|>|<|≥|≤|≠|超過|超过|低於|低于|大於|大于|小於|小于|至少|最多|以上|以下|不超過|不超过|不少於|不少于|\b(?:at\s+least|at\s+most|more\s+than|less\s+than|greater\s+than|fewer\s+than|over|under|above|below)\b/gi;
+const NUMBER_UNIT_RE =
+  /(?:(?:NT|US)\$|\$|€|£|¥|\b(?:USD|TWD|EUR|GBP|JPY)\s*)?[+-±]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:%|％|KiB|MiB|GiB|TiB|KB|MB|GB|TB|B|ms|s|m|h|d|px|em|rem|kg|g|km|cm|mm|°[CF]|元|塊|块|倍|次|個|个|人|台|筆|笔))?/gi;
+const CJK_NUMBER_RE =
+  /百分之[零一二三四五六七八九十百千點点]+|[正負负]?[零一二三四五六七八九十百千萬億兩两]+(?:[點点][零一二三四五六七八九]+)?(?:%|％|元|塊|块|倍|次|個|个|人|台|筆|笔)?/g;
+
+const BARE_DOMAIN_RE =
+  /\b(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|org|net|io|dev|ai|app|cloud|edu|gov|co|tw|jp|uk|de|fr|test|local|internal)\b/gi;
+const UNIX_PATH_RE = /(?:^|[\s([{"'`])((?:~|\.{1,2})?\/[A-Za-z0-9._\-/@~+]+)/g;
+const RELATIVE_PATH_RE = /\b[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\b/g;
+const WINDOWS_PATH_RE = /\b[A-Za-z]:\\[^\s<>"'`]+/g;
+
+const MENTION_RE = /(?:^|[\s([{"'`])(@[A-Za-z0-9_.-]+)/g;
+const BACKTICK_RE = /`([^`\n]+)`/g;
+const TECH_IDENT_RE =
+  /\b(?:[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)+|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[A-Za-z0-9]*)\b/g;
+const CAPITALIZED_WORD_RE = /\b[A-Z][a-z]{1,}\b/g;
+const ASCII_WORD_RE = /\b[a-z0-9][a-z0-9_-]*\b/gi;
 
 function isCjk(code: number): boolean {
   return (
@@ -20,9 +112,8 @@ function isCjk(code: number): boolean {
   );
 }
 
-function stripLeadingTimestamp(value: string): string {
-  const stripped = value.replace(LEADING_TIMESTAMP, "");
-  return stripped.length > 0 ? stripped : value;
+function normalizeExactWhitespace(value: string): string {
+  return value.replace(/\r\n?/g, "\n").trim().replace(/\s+/g, " ");
 }
 
 function trimUrlCandidate(raw: string): string {
@@ -134,24 +225,301 @@ function urlSpan(text: string, start: number): { raw: string; end: number } {
   return { raw: trimUrlCandidate(token), end: start + token.length };
 }
 
-function extractUrls(text: string): Set<string> {
+function extractUrlSpans(text: string): {
+  urls: Set<string>;
+  withoutUrls: string;
+} {
   const urls = new Set<string>();
+  const parts: string[] = [];
   let cursor = 0;
   while (cursor < text.length) {
     const found = /https?:\/\//i.exec(text.slice(cursor));
-    if (!found) break;
+    if (!found) {
+      parts.push(text.slice(cursor));
+      break;
+    }
     const start = cursor + found.index;
     const span = urlSpan(text, start);
+    const hasAngleOpener =
+      start > cursor && text[start - 1] === "<" && span.end > start;
+    parts.push(text.slice(cursor, hasAngleOpener ? start - 1 : start));
+    parts.push(" ");
     if (span.raw) urls.add(canonicalUrl(span.raw));
     cursor = span.end > start ? span.end : start + 1;
   }
-  return urls;
+  return { urls, withoutUrls: parts.join("") };
 }
 
-function profileText(text: string): TextProfile {
-  const sliced = text.slice(0, RECALL_DEDUP_TEXT_CHARS);
-  const source = stripLeadingTimestamp(sliced).toLowerCase();
-  let norm = "";
+function matchAllNormalized(
+  text: string,
+  regex: RegExp,
+  transform: (match: RegExpExecArray) => string = (m) =>
+    m[0].toLowerCase().replace(/\s+/g, " ").trim(),
+): string[] {
+  const out: string[] = [];
+  const cloned = new RegExp(regex.source, regex.flags);
+  let match: RegExpExecArray | null;
+  while ((match = cloned.exec(text)) !== null) {
+    if (match[0].length === 0) {
+      cloned.lastIndex += 1;
+      continue;
+    }
+    const value = transform(match);
+    if (value) out.push(value);
+  }
+  return out;
+}
+
+function multisetEquals(
+  left: readonly string[],
+  right: readonly string[],
+): boolean {
+  if (left.length !== right.length) return false;
+  if (left.length === 0) return true;
+  const counts = new Map<string, number>();
+  for (const item of left) counts.set(item, (counts.get(item) ?? 0) + 1);
+  for (const item of right) {
+    const next = (counts.get(item) ?? 0) - 1;
+    if (next < 0) return false;
+    if (next === 0) counts.delete(item);
+    else counts.set(item, next);
+  }
+  return counts.size === 0;
+}
+
+function setEquals(
+  left: ReadonlySet<string>,
+  right: ReadonlySet<string>,
+): boolean {
+  if (left.size !== right.size) return false;
+  for (const value of left) if (!right.has(value)) return false;
+  return true;
+}
+
+function extractPolarityTokens(text: string): string[] {
+  const normalizedQuotes = text.replace(/[’‘]/g, "'");
+  const en = matchAllNormalized(
+    normalizedQuotes,
+    EN_POLARITY_RE,
+    (m) => `en:${m[0].toLowerCase()}`,
+  );
+  const zhMulti = matchAllNormalized(
+    normalizedQuotes,
+    ZH_POLARITY_MULTI_RE,
+    (m) => `zhm:${m[0]}`,
+  );
+  const zhNeg = matchAllNormalized(
+    normalizedQuotes,
+    ZH_NEGATION_CHAR_RE,
+    (m) => `zhn:${m[0]}`,
+  );
+  return [...en, ...zhMulti, ...zhNeg];
+}
+
+function extractUrlAndPathSignature(text: string): {
+  urls: Set<string>;
+  domains: Set<string>;
+  paths: Set<string>;
+  withoutUrls: string;
+} {
+  const { urls, withoutUrls } = extractUrlSpans(text);
+  const domains = new Set(matchAllNormalized(withoutUrls, BARE_DOMAIN_RE));
+  const unixPaths = matchAllNormalized(withoutUrls, UNIX_PATH_RE, (m) =>
+    (m[1] ?? "").replace(/[.,;:!?'"\]}>)]+$/, ""),
+  ).filter((p) => p.length > 1 && !/^\d+\/\d+$/.test(p));
+  const relativePaths = matchAllNormalized(withoutUrls, RELATIVE_PATH_RE, (m) =>
+    m[0].replace(/[.,;:!?'"\]}>)]+$/, ""),
+  ).filter(
+    (p) =>
+      !/^\d+(?:\/\d+)+$/.test(p) &&
+      (/[._-]/.test(p) || p.split("/").length >= 3),
+  );
+  const winPaths = matchAllNormalized(withoutUrls, WINDOWS_PATH_RE, (m) =>
+    m[0].replace(/[.,;:!?'"\]}>)]+$/, "").toLowerCase(),
+  );
+  return {
+    urls,
+    domains,
+    paths: new Set([...unixPaths, ...relativePaths, ...winPaths]),
+    withoutUrls,
+  };
+}
+
+function extractVersionTokens(textWithoutUrls: string): string[] {
+  const semver = matchAllNormalized(textWithoutUrls, VERSION_SEMVER_RE);
+  const prIssue = matchAllNormalized(textWithoutUrls, PR_ISSUE_RE, (m) =>
+    m[0].toLowerCase().replace(/\s+/g, ""),
+  );
+  const sha = matchAllNormalized(textWithoutUrls, HEX_SHA_RE);
+  return [...semver, ...prIssue, ...sha];
+}
+
+function extractDateTimeTokens(textWithoutUrls: string): string[] {
+  return [
+    ...matchAllNormalized(textWithoutUrls, ISO_DATE_TIME_RE),
+    ...matchAllNormalized(textWithoutUrls, SLASH_DATE_RE),
+    ...matchAllNormalized(textWithoutUrls, CJK_DATE_RE),
+    ...matchAllNormalized(textWithoutUrls, CLOCK_TIME_RE),
+    ...matchAllNormalized(textWithoutUrls, WEEKDAY_RE),
+    ...matchAllNormalized(textWithoutUrls, EN_MONTH_RE),
+    ...matchAllNormalized(textWithoutUrls, DURATION_RE, (m) =>
+      m[0].toLowerCase().replace(/\s+/g, ""),
+    ),
+    ...matchAllNormalized(textWithoutUrls, RELATIVE_TIME_RE),
+  ];
+}
+
+function extractNumericTokens(textWithoutUrls: string): string[] {
+  const ops = matchAllNormalized(
+    textWithoutUrls,
+    COMPARISON_OP_RE,
+    (m) => `op:${m[0].toLowerCase().replace(/\s+/g, " ")}`,
+  );
+  const nums = matchAllNormalized(
+    textWithoutUrls,
+    NUMBER_UNIT_RE,
+    (m) => `num:${m[0].replace(/,/g, "").replace(/\s+/g, "").toLowerCase()}`,
+  );
+  const cjkNums = matchAllNormalized(
+    textWithoutUrls,
+    CJK_NUMBER_RE,
+    (m) => `cjknum:${m[0]}`,
+  );
+  return [...ops, ...nums, ...cjkNums];
+}
+
+function hasSubjectOrEntityMismatch(
+  leftRaw: string,
+  rightRaw: string,
+  leftWithoutUrls: string,
+  rightWithoutUrls: string,
+): boolean {
+  const leftMentions = new Set(
+    matchAllNormalized(leftWithoutUrls, MENTION_RE, (m) =>
+      (m[1] ?? "").toLowerCase(),
+    ),
+  );
+  const rightMentions = new Set(
+    matchAllNormalized(rightWithoutUrls, MENTION_RE, (m) =>
+      (m[1] ?? "").toLowerCase(),
+    ),
+  );
+  if (!setEquals(leftMentions, rightMentions)) return true;
+
+  const leftBackticks = new Set(
+    matchAllNormalized(leftWithoutUrls, BACKTICK_RE, (m) =>
+      (m[1] ?? "").trim(),
+    ),
+  );
+  const rightBackticks = new Set(
+    matchAllNormalized(rightWithoutUrls, BACKTICK_RE, (m) =>
+      (m[1] ?? "").trim(),
+    ),
+  );
+  if (!setEquals(leftBackticks, rightBackticks)) return true;
+
+  const leftWords = new Set(matchAllNormalized(leftRaw, ASCII_WORD_RE));
+  const rightWords = new Set(matchAllNormalized(rightRaw, ASCII_WORD_RE));
+
+  const leftTech = new Set(matchAllNormalized(leftWithoutUrls, TECH_IDENT_RE));
+  const rightTech = new Set(
+    matchAllNormalized(rightWithoutUrls, TECH_IDENT_RE),
+  );
+  for (const token of leftTech) if (!rightWords.has(token)) return true;
+  for (const token of rightTech) if (!leftWords.has(token)) return true;
+
+  const leftCaps = new Set(
+    matchAllNormalized(leftWithoutUrls, CAPITALIZED_WORD_RE),
+  );
+  const rightCaps = new Set(
+    matchAllNormalized(rightWithoutUrls, CAPITALIZED_WORD_RE),
+  );
+  for (const token of leftCaps) if (!rightWords.has(token)) return true;
+  for (const token of rightCaps) if (!leftWords.has(token)) return true;
+
+  return false;
+}
+
+function rewriteMarkdownLinksLosslessly(text: string): string {
+  const out: string[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const found = /https?:\/\//i.exec(text.slice(cursor));
+    if (!found) {
+      out.push(text.slice(cursor));
+      break;
+    }
+    const urlStart = cursor + found.index;
+    const span = urlSpan(text, urlStart);
+    const canonical = span.raw ? canonicalUrl(span.raw) : "";
+    const isAngle = text[urlStart - 1] === "<";
+    const isInlineAngle =
+      isAngle && text.slice(Math.max(0, urlStart - 3), urlStart) === "](<";
+    const isInline =
+      isInlineAngle || text.slice(Math.max(0, urlStart - 2), urlStart) === "](";
+
+    if (isInline) {
+      const closeBracket = isInlineAngle ? urlStart - 3 : urlStart - 2;
+      const openBracket = text.lastIndexOf("[", closeBracket);
+      if (openBracket >= cursor) {
+        const label = text.slice(openBracket + 1, closeBracket);
+        const cleanLabel = label.trim().toLowerCase();
+        out.push(text.slice(cursor, openBracket));
+        if (!cleanLabel || canonical.toLowerCase().includes(cleanLabel)) {
+          out.push(canonical);
+        } else {
+          out.push(`${label} ${canonical}`);
+        }
+        cursor = span.end > urlStart ? span.end : urlStart + 1;
+        continue;
+      }
+    }
+
+    if (isAngle && text[span.end - 1] === ">") {
+      out.push(text.slice(cursor, urlStart - 1));
+      out.push(canonical);
+      cursor = span.end;
+      continue;
+    }
+
+    out.push(text.slice(cursor, urlStart));
+    out.push(canonical);
+    cursor = span.end > urlStart ? span.end : urlStart + 1;
+  }
+  return out.join("");
+}
+
+// Normalize trivial formatting/punctuation/whitespace and a closed allowlist of
+// non-substantive recall framing prefixes. Preserves all factual content.
+function normalizeCoreForSafeFold(text: string): string {
+  const withoutLinkWrappers = rewriteMarkdownLinksLosslessly(text);
+
+  const unframed = withoutLinkWrappers
+    .trim()
+    .replace(/^(?:[-*•]\s+|>\s+|#{1,6}\s+)/, "")
+    .replace(FRAMING_PREFIXES, "")
+    .toLowerCase();
+
+  let core = "";
+  for (const char of unframed) {
+    const code = char.codePointAt(0) ?? 0;
+    if (
+      isCjk(code) ||
+      (code >= 48 && code <= 57) ||
+      (code >= 97 && code <= 122)
+    ) {
+      core += char;
+    }
+  }
+  return core;
+}
+
+function buildFeatures(text: string): {
+  looseNorm: string;
+  features: Set<string>;
+} {
+  const source = text.slice(0, RECALL_DEDUP_TEXT_CHARS).toLowerCase();
+  let looseNorm = "";
   const features = new Set<string>();
   let word = "";
   let previousCjk = "";
@@ -163,7 +531,7 @@ function profileText(text: string): TextProfile {
     const code = char.codePointAt(0) ?? 0;
     if (isCjk(code)) {
       flushWord();
-      norm += char;
+      looseNorm += char;
       if (previousCjk) features.add(`c:${previousCjk}${char}`);
       previousCjk = char;
       continue;
@@ -171,13 +539,158 @@ function profileText(text: string): TextProfile {
     previousCjk = "";
     if ((code >= 48 && code <= 57) || (code >= 97 && code <= 122)) {
       word += char;
-      norm += char;
+      looseNorm += char;
       continue;
     }
     flushWord();
   }
   flushWord();
-  return { norm, features, urls: extractUrls(sliced) };
+  return { looseNorm, features };
+}
+
+function isStrictTokenSubset(
+  left: ReadonlySet<string>,
+  right: ReadonlySet<string>,
+): boolean {
+  if (left.size === 0 || right.size === 0 || left.size === right.size) {
+    return false;
+  }
+  const [small, large] = left.size < right.size ? [left, right] : [right, left];
+  for (const token of small) if (!large.has(token)) return false;
+  return true;
+}
+
+/**
+ * Deterministic P0 hard-guard for near-duplicate recall folding.
+ *
+ * Compares raw memory texts before allowing any fold. When `hardBlocked` is
+ * true, a future semantic layer (P1a) MUST NOT override the block. When two
+ * non-identical texts cannot be reliably proven equivalent, this fails closed
+ * and keeps both.
+ */
+export function evaluateHardGuard(a: string, b: string): HardGuardDecision {
+  if (a === b || normalizeExactWhitespace(a) === normalizeExactWhitespace(b)) {
+    return {
+      allowFold: true,
+      hardBlocked: false,
+      reason: "exact_duplicate",
+      reasons: [],
+    };
+  }
+
+  if (
+    a.length > RECALL_DEDUP_TEXT_CHARS ||
+    b.length > RECALL_DEDUP_TEXT_CHARS
+  ) {
+    return {
+      allowFold: false,
+      hardBlocked: true,
+      reason: "oversized_text",
+      reasons: ["oversized_text"],
+    };
+  }
+
+  const reasons: HardGuardBlockReason[] = [];
+
+  if (!multisetEquals(extractPolarityTokens(a), extractPolarityTokens(b))) {
+    reasons.push("negation_or_auth_mismatch");
+  }
+
+  const aUrls = extractUrlAndPathSignature(a);
+  const bUrls = extractUrlAndPathSignature(b);
+  if (
+    !setEquals(aUrls.urls, bUrls.urls) ||
+    !setEquals(aUrls.domains, bUrls.domains) ||
+    !setEquals(aUrls.paths, bUrls.paths)
+  ) {
+    reasons.push("url_or_path_mismatch");
+  }
+
+  if (
+    !multisetEquals(
+      extractVersionTokens(aUrls.withoutUrls),
+      extractVersionTokens(bUrls.withoutUrls),
+    )
+  ) {
+    reasons.push("version_mismatch");
+  }
+
+  if (
+    !multisetEquals(
+      extractDateTimeTokens(aUrls.withoutUrls),
+      extractDateTimeTokens(bUrls.withoutUrls),
+    )
+  ) {
+    reasons.push("date_or_time_mismatch");
+  }
+
+  if (
+    !multisetEquals(
+      extractNumericTokens(aUrls.withoutUrls),
+      extractNumericTokens(bUrls.withoutUrls),
+    )
+  ) {
+    reasons.push("numeric_or_unit_mismatch");
+  }
+
+  if (hasSubjectOrEntityMismatch(a, b, aUrls.withoutUrls, bUrls.withoutUrls)) {
+    reasons.push("subject_or_entity_mismatch");
+  }
+
+  if (reasons.length > 0) {
+    return {
+      allowFold: false,
+      hardBlocked: true,
+      reason: reasons[0] as HardGuardBlockReason,
+      reasons,
+    };
+  }
+
+  const coreA = normalizeCoreForSafeFold(a);
+  const coreB = normalizeCoreForSafeFold(b);
+  if (coreA.length > 0 && coreA === coreB) {
+    return {
+      allowFold: true,
+      hardBlocked: false,
+      reason: "safe_near_duplicate",
+      reasons: [],
+    };
+  }
+
+  if (
+    coreA.length > 0 &&
+    coreB.length > 0 &&
+    (coreA.includes(coreB) || coreB.includes(coreA))
+  ) {
+    return {
+      allowFold: false,
+      hardBlocked: true,
+      reason: "additive_info",
+      reasons: ["additive_info"],
+    };
+  }
+
+  const featuresA = buildFeatures(a).features;
+  const featuresB = buildFeatures(b).features;
+  if (isStrictTokenSubset(featuresA, featuresB)) {
+    return {
+      allowFold: false,
+      hardBlocked: true,
+      reason: "additive_info",
+      reasons: ["additive_info"],
+    };
+  }
+
+  return {
+    allowFold: false,
+    hardBlocked: false,
+    reason: "unverifiable_difference",
+    reasons: ["unverifiable_difference"],
+  };
+}
+
+export function canSafelyFoldNearDuplicate(a: string, b: string): boolean {
+  return evaluateHardGuard(a, b).allowFold;
 }
 
 function jaccardAtLeast(left: Set<string>, right: Set<string>): boolean {
@@ -191,29 +704,43 @@ function jaccardAtLeast(left: Set<string>, right: Set<string>): boolean {
   return union > 0 && intersection * 5 >= union * 3;
 }
 
-function hasUrlAbsentFromKept(
-  urls: Set<string>,
-  kept: readonly TextProfile[],
+function isNearDuplicateCandidate(
+  candidate: TextProfile,
+  kept: TextProfile,
 ): boolean {
-  if (urls.size === 0) return false;
-  const seen = new Set<string>();
-  for (const profile of kept) {
-    for (const url of profile.urls) seen.add(url);
+  if (candidate.exactNorm === kept.exactNorm) return true;
+  if (candidate.coreNorm.length > 0 && candidate.coreNorm === kept.coreNorm) {
+    return true;
   }
-  for (const url of urls) if (!seen.has(url)) return true;
-  return false;
-}
-
-function isNearDuplicate(candidate: TextProfile, kept: TextProfile): boolean {
-  if (candidate.norm === kept.norm) return true;
-  const minLength = Math.min(candidate.norm.length, kept.norm.length);
+  if (candidate.looseNorm === kept.looseNorm) return true;
+  const minLength = Math.min(candidate.looseNorm.length, kept.looseNorm.length);
   if (
     minLength >= MIN_SUBSTRING_CHARS &&
-    (candidate.norm.includes(kept.norm) || kept.norm.includes(candidate.norm))
+    (candidate.looseNorm.includes(kept.looseNorm) ||
+      kept.looseNorm.includes(candidate.looseNorm))
+  ) {
+    return true;
+  }
+  // Short-string substring candidates (e.g. "同意部署" vs "不同意部署").
+  if (
+    minLength >= 2 &&
+    (candidate.looseNorm.includes(kept.looseNorm) ||
+      kept.looseNorm.includes(candidate.looseNorm))
   ) {
     return true;
   }
   return jaccardAtLeast(candidate.features, kept.features);
+}
+
+function profileText(text: string): TextProfile {
+  const { looseNorm, features } = buildFeatures(text);
+  return {
+    raw: text,
+    exactNorm: normalizeExactWhitespace(text),
+    coreNorm: normalizeCoreForSafeFold(text),
+    looseNorm,
+    features,
+  };
 }
 
 function readText(item: unknown): string | undefined {
@@ -222,13 +749,36 @@ function readText(item: unknown): string | undefined {
   return typeof text === "string" ? text : undefined;
 }
 
-export function deduplicateRecallResults<T>(
+export function deduplicateRecallResultsWithStats<T>(
   results: readonly T[] | null | undefined,
-): T[] {
-  if (!results || results.length === 0) return [];
+): DeduplicateRecallResult<T> {
+  if (!results || results.length === 0) {
+    return {
+      results: [],
+      stats: {
+        totalInput: 0,
+        scanned: 0,
+        candidates: 0,
+        kept: 0,
+        folded: 0,
+        exactDuplicatesFolded: 0,
+        safeNearDuplicatesFolded: 0,
+        protected: 0,
+        protectedByReason: {},
+      },
+    };
+  }
+
   const scan = Math.min(results.length, RECALL_DEDUP_SCAN_LIMIT);
   const kept: T[] = [];
   const profiles: TextProfile[] = [];
+  const protectedByReason: Partial<Record<HardGuardBlockReason, number>> = {};
+  let candidates = 0;
+  let folded = 0;
+  let exactDuplicatesFolded = 0;
+  let safeNearDuplicatesFolded = 0;
+  let protectedCount = 0;
+
   for (let index = 0; index < scan; index += 1) {
     const item = results[index] as T;
     const text = readText(item);
@@ -237,23 +787,65 @@ export function deduplicateRecallResults<T>(
       continue;
     }
     const profile = profileText(text);
-    // A URL past the scanned prefix, or any canonical URL not already kept,
-    // must win before equality, substring, and Jaccard.
-    if (
-      text.length > RECALL_DEDUP_TEXT_CHARS ||
-      hasUrlAbsentFromKept(profile.urls, profiles)
-    ) {
-      kept.push(item);
-      profiles.push(profile);
+    let foldDecision: HardGuardDecision | undefined;
+    let firstBlockReason: HardGuardBlockReason | undefined;
+
+    for (const prior of profiles) {
+      if (!isNearDuplicateCandidate(profile, prior)) continue;
+      const decision = evaluateHardGuard(profile.raw, prior.raw);
+      if (decision.allowFold) {
+        foldDecision = decision;
+        break;
+      }
+      if (firstBlockReason === undefined) {
+        firstBlockReason = decision.reason as HardGuardBlockReason;
+      }
+    }
+
+    if (foldDecision) {
+      candidates += 1;
+      folded += 1;
+      if (foldDecision.reason === "exact_duplicate") {
+        exactDuplicatesFolded += 1;
+      } else {
+        safeNearDuplicatesFolded += 1;
+      }
       continue;
     }
-    const duplicate = profiles.some((prior) => isNearDuplicate(profile, prior));
-    if (duplicate) continue;
+
+    if (firstBlockReason !== undefined) {
+      candidates += 1;
+      protectedCount += 1;
+      protectedByReason[firstBlockReason] =
+        (protectedByReason[firstBlockReason] ?? 0) + 1;
+    }
+
     kept.push(item);
     profiles.push(profile);
   }
+
   for (let index = scan; index < results.length; index += 1) {
     kept.push(results[index] as T);
   }
-  return kept;
+
+  return {
+    results: kept,
+    stats: {
+      totalInput: results.length,
+      scanned: scan,
+      candidates,
+      kept: kept.length,
+      folded,
+      exactDuplicatesFolded,
+      safeNearDuplicatesFolded,
+      protected: protectedCount,
+      protectedByReason,
+    },
+  };
+}
+
+export function deduplicateRecallResults<T>(
+  results: readonly T[] | null | undefined,
+): T[] {
+  return deduplicateRecallResultsWithStats(results).results;
 }
